@@ -93,6 +93,29 @@ abstract class HomeBase extends FrameLayout {
         return id.equals("continue") ? "Continue watching" : "Watchlist";
     }
 
+    /** A small corner label for a service whose picture still contains ads. Null when there is nothing to say. */
+    static android.widget.TextView adsMark(android.content.Context c, String serviceId) {
+        String note = AdsNote.pill(serviceId);
+        if (note == null) return null;
+        android.widget.TextView t = Ui.kicker(c, note, 10, 0xFFF4F1EA);
+        t.setBackground(Ui.rounded(0xE0101418, Ui.dp(c, 6)));
+        int x = Ui.dp(c, 6), y = Ui.dp(c, 2);
+        t.setPadding(x, y, x, y);
+        return t;
+    }
+
+    /** Puts {@link #adsMark} in the top-start corner of {@code plate}. The plate's size does not change. */
+    static void addAdsMark(android.widget.FrameLayout plate, String serviceId) {
+        android.widget.TextView t = adsMark(plate.getContext(), serviceId);
+        if (t == null) return;
+        android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.START);
+        int m = Ui.dp(plate.getContext(), 8);
+        lp.setMargins(m, m, m, 0);
+        plate.addView(t, lp);
+    }
+
     private View okView;
     private boolean okLong;
 

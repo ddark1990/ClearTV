@@ -72,7 +72,7 @@ One row per id. Add new ids at the bottom.
 | SignInError | a sign-in failure after the code was approved; `SignInCard` stops polling and shows it |
 | LiveLists | per-service live Favorites and Recently watched channels, stored on the TV (`live_lists` preferences) |
 | hover preview | a muted 480p preview of a focused on-demand tile after 1.5 s (`HoverPreview`), for services with a clear stream |
-| Autoplay next | Settings switch (off by default); off, the Up next card waits for OK |
+| Autoplay next | Saved switch (off by default), in Settings and in the playback options while a video is playing. Off, the Up next card waits for OK. The same switch is on the card at the end |
 | theme | A ClearTV look and home layout in the JSON format of `docs/THEMES.md` (`format: cleartv-theme`, version 1); built-ins in `assets/themes/`, saved custom ones in the `themes` preferences |
 | theme preview | A theme shown for 5-300 s (default 30) with a countdown banner; it reverts unless confirmed (Settings > Theme, the phone page or `api/confirm`) |
 | Stargazer | The default and fallback theme (id `default`): the classic 0.1.16 home, formerly called Default |
@@ -88,7 +88,25 @@ One row per id. Add new ids at the bottom.
 | theme store / Get themes | The public repo's `themes/` folder (`index.json`, theme files, previews), browsed in Themes > Get themes; downloads checked against the index's size and SHA-256 and the theme validator |
 | update source | `BuildConfig.UPDATE_URL`, the public repo's latest GitHub release; updates install only with the same signing certificate and a matching SHA-256 |
 | store index | `themes/index.json` (`cleartv-theme-index` version 1): id, name, author, version, description, file, size, sha256, preview, previewSize, previewSha256 per theme |
-| home refresh | YouTube Home reordering (`YouTubeSource.refreshHome`, `tv/Fresh`): videos already shown move back, a shown shelf rotates, and a New for you / New channels row is added from a this-month search |
-| fresh search | A YouTube video search limited to uploads from the past month (the search page's "This month" filter), used on YouTube Home and in More like this to surface smaller and newer channels |
+| home refresh | YouTube Home (`YouTubeSource.refreshHome`, `tv/HomeFeed`): YouTube's own shelves stay in front. Every shelf's on-screen front is remembered. A shelf that cannot fill that front with videos not yet shown loads its next page. A video shown twice, or watched, stays behind that front. Recent watches add one short New for you row, at most two videos from any one watch. The counts persist across restarts |
+| related list | YouTube's own next-video response (`webRelated` and the TV next rail). It is one recommendation, not a measured audience overlap. A second copy of the same response is not new evidence |
 | watch-time report | A signed-in report of how far a YouTube video was played, sent to YouTube's own watch-time URL from the TV player so the account's recommendations can move |
 | picker preview | The miniature beside the theme list in Settings > Theme (`ThemePreview`). The name changes with the highlight; the picture updates 200 ms after the highlight rests. A version 2 theme is drawn once by `LayoutSnapshot` and reused while that theme object stays on the list |
+| seen-history | `tv/Seen`: a per-service local record (`seen_log` preference) of videos (`v:`), channels (`c:`) and titles (`t:`) put in front of the viewer, how often and when, and whether a video was watched. Shown pressure fades by half every 36 h. A watch sticks only on a video or title (`v:` / `t:`), never on a channel (`c:`) |
+| More like this video | The first YouTube More like this row: on-subject videos from the related lists, skipping ones already shown, duplicate titles and short clips when the video you opened is long. Similar channels follow that row |
+| Similar channels | The YouTube More like this row of channel tiles (other channels on the same subject, "New to you" when never shown, watched or followed), followed by a "Similar channel: <name>" row for each of the first five: the channel tile and its newest videos |
+| channel search | A YouTube search with the "Channels" filter (`youtube.similar.channelParams`), run on one of the video's descriptor phrases in More like this to find channels by topic |
+| visit rotation | A per-screen counter (`ml_visit`, `similar_visit`, `home_visit`) that picks which videos are widened, which phrases are searched and how near-equal results are shuffled, so each visit differs |
+| subscribed channels list | The names of the channels a signed-in YouTube account follows (`subs_keys`), read from Subscriptions at most once a day; those channels sink in Similar channels and New for you instead of leading |
+| Similar shows | The second More like this row on Tubi, Prime Video and Paramount+ when there are both films and series: the series, after a first "More like this title" row of the rest |
+| shell mode | `state/Shell`: the main screen is home, a service, or HTML fullscreen, and only one of those at a time |
+| pointer phase | `state/Pointer`: the D-pad pointer is idle, revealing, moving or dragging; an edge-scroll script carries a generation and times out |
+| focus generation | `state/FocusGate`: the round trip that moves the page highlight; a callback from an older press cannot tap after home or a new page |
+| browse load | `state/BrowseLoad`: a service screen is a section, search or a title, and each load has a generation so a late page, a failed cache refresh and a failed More like this stay distinct |
+| up next phase | `state/UpNext`: before the credits, counting through them, counting after the end, cancelled, or waiting on the card after the end |
+| web play phase | `state/WebPlay`: a web player is behind the cover, playing, or ended; the clock and the page's own messages share that one phase |
+| seek target | `state/Seek`: the position a fast-forward or rewind already asked for. The next press steps from that, and a playhead report still at an older spot cannot pull it back |
+| tune phase | `state/Tune`: a Pluto tune is idle, booting a session, preparing, playing or recovering; only the newest boot may start the stream |
+| ads note | `AdsNote`: the short line on Tubi and Pluto TV ("Live ads stay"). Prime Video, YouTube and Paramount+ have none |
+| playback error log | `tv/PlaybackLog`: the last 200 JSON lines of player errors and 10-second stalls, in `filesDir/playback-errors.jsonl`, including `codec`. Also logged as `CTV.PlaybackErr`. `PlaybackLogDumpReceiver` prints the file to logcat as `CTV.PlaybackLog` |
+| avoid AV1 | Settings switch `avoidAv1` (on by default): the YouTube embed is told AV1 is unsupported, so it plays VP9 or H.264 |

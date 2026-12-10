@@ -227,6 +227,7 @@ final class HomeView extends HomeBase {
                 plate.addView(initial, new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
             }
+            addAdsMark(plate, s.id);
             tile.addView(plate, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
             TextView t = Ui.text(c, s.name.toUpperCase(java.util.Locale.ROOT), 17, Ui.TEXT);

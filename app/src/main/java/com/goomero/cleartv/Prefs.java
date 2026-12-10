@@ -29,6 +29,12 @@ public final class Prefs {
     public void setCosmeticOn(boolean v) { sp.edit().putBoolean("cosmetic", v).apply(); }
     public boolean scriptletsOn() { return sp.getBoolean("scriptlets", true); }
     public void setScriptletsOn(boolean v) { sp.edit().putBoolean("scriptlets", v).apply(); }
+    /** YouTube embed: tell the player AV1 is unsupported so it picks VP9 or H.264. On by default. */
+    public boolean avoidAv1() { return sp.getBoolean("avoidAv1", true); }
+    public void setAvoidAv1(boolean v) { sp.edit().putBoolean("avoidAv1", v).apply(); }
+    /** YouTube embed: also report VP9 unsupported so the player picks H.264. Off by default. */
+    public boolean preferH264() { return sp.getBoolean("preferH264", false); }
+    public void setPreferH264(boolean v) { sp.edit().putBoolean("preferH264", v).apply(); }
     public boolean autoUpdate() { return sp.getBoolean("autoUpdate", true); }
     public void setAutoUpdate(boolean v) { sp.edit().putBoolean("autoUpdate", v).apply(); }
     public long lastUpdate() { return sp.getLong("lastUpdate", 0); }

@@ -86,7 +86,11 @@ public final class Images {
         pool.execute(new Runnable() {
             @Override
             public void run() {
-                prune();
+                try {
+                    prune();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "prune: " + e.getClass().getSimpleName());
+                }
             }
         });
     }
@@ -192,12 +196,29 @@ public final class Images {
         long total = 0;
         for (File f : files) total += f.length();
         if (total <= DISK_MAX) return;
-        Arrays.sort(files, new Comparator<File>() {
+        // Snapshot the times. Another load updates a file's time while this runs, and a live
+        // lastModified() read then makes the sort order change underneath TimSort.
+        final long[] when = new long[files.length];
+        final String[] name = new String[files.length];
+        final Integer[] order = new Integer[files.length];
+        for (int i = 0; i < files.length; i++) {
+            when[i] = files[i].lastModified();
+            name[i] = files[i].getName();
+            order[i] = i;
+        }
+        Arrays.sort(order, new Comparator<Integer>() {
             @Override
-            public int compare(File a, File b) {
-                return Long.compare(a.lastModified(), b.lastModified());
+            public int compare(Integer a, Integer b) {
+                int c = Long.compare(when[a], when[b]);
+                if (c != 0) return c;
+                String na = name[a], nb = name[b];
+                if (na == null || nb == null) return na == nb ? 0 : (na == null ? -1 : 1);
+                return na.compareTo(nb);
             }
         });
+        File[] sorted = new File[files.length];
+        for (int i = 0; i < files.length; i++) sorted[i] = files[order[i]];
+        files = sorted;
         for (File f : files) {
             if (total <= DISK_MAX * 3 / 4) break;
             total -= f.length();

@@ -1,8 +1,18 @@
 {
  "schema": 1,
- "version": 5,
- "published": "2026-10-27T02:30:00Z",
+ "version": 10,
+ "published": "2026-11-06T21:00:00Z",
  "notes": "ClearTV service adapter config, built into the app. Changes ship as a new app version.",
+ "seen": {
+  "halfLifeHours": 36,
+  "watched": 1.5,
+  "max": 900,
+  "strength": 1.2,
+  "spread": 0.3
+ },
+ "similar": {
+  "titleRow": 16
+ },
  "youtube": {
   "api": "https://www.youtube.com/youtubei/v1/",
   "tvClientName": "TVHTML5",
@@ -63,18 +73,24 @@
    "video": "jNQXAC9e7gk"
   },
   "home": {
-   "continuations": 2,
-   "continuationMs": 2000,
-   "seeds": 2,
+   "continuations": 12,
+   "continuationMs": 5000,
+   "seeds": 3,
+   "hop2": 3,
    "freshMs": 2800,
    "channels": 12,
-   "seen": 240,
-   "freshParams": "EgQIBBAB"
+   "perChannel": 2,
+   "strip": 6,
+   "perSubject": 2,
+   "backfill": 8,
+   "shownCap": 2000,
+   "seen": 8,
+   "seenShelves": 0,
+   "seenFront": 6
   },
   "similar": {
-   "seeds": 4,
-   "channels": 30,
-   "channelTiles": 20,
+   "seeds": 6,
+   "channelTiles": 12,
    "ownVideos": 6,
    "moreVideos": 40,
    "firstMs": 8000,
@@ -82,10 +98,10 @@
    "metaMs": 400,
    "movies": 20,
    "avatarLookups": 20,
-   "searches": 2,
-   "searchWeight": 30,
+   "searches": 1,
+   "searchWeight": 15,
    "videoParams": "EgIQAQ%3D%3D",
-   "freshSearches": 1,
+   "freshSearches": 0,
    "freshParams": "EgQIBBAB",
    "freshWeight": 50,
    "freshBoost": 1,
@@ -93,9 +109,9 @@
    "repeatPenalty": 0.8,
    "recentDays": 14,
    "monthDays": 45,
-   "modestViews": 20000,
-   "midViews": 150000,
-   "megaViews": 2000000,
+   "spamViews": 500,
+   "tractionViews": 10000,
+   "velocityPerDay": 200,
    "descriptor": {
     "tag": 3,
     "hashtag": 3,
@@ -110,8 +126,24 @@
     "searchFit": 0.5,
     "fitWeight": 2,
     "miss": 0.6
-   }
-  }
+   },
+   "seedPool": 12,
+   "extraPhrases": 3,
+   "videoRow": 20,
+   "videosPerChannel": 2,
+   "channelRows": 5,
+   "channelRowVideos": 6,
+   "channelVideos": 8,
+   "channelVideosMs": 2500,
+   "channelSearchWeight": 15,
+   "channelSearchMinFit": 0.34,
+   "channelParams": "EgIQAg%3D%3D",
+   "channelVideosParams": "EgZ2aWRlb3PyBgQKAjoA",
+   "subscribedFactor": 0.35,
+   "seenStrength": 1.5,
+   "spread": 0.3
+  },
+  "subsRefreshHours": 24
  },
  "tubi": {
   "account": "https://account.production-public.tubi.io",
@@ -253,6 +285,10 @@
   "skipButton": ".atvwebplayersdk-skipelement-button,[class*=skipelement] button",
   "probe": {
    "detail": "/detail/0J1DW15U5F8I6MR5750BWMO6Y1"
+  },
+  "similar": {
+   "seeds": 2,
+   "waitMs": 4500
   }
  },
  "pluto": {
@@ -299,6 +335,9 @@
   "drmSession": "/v3.1/{platform}/irdeto-control/session-token.json",
   "streams": "/v3.1/{platform}/video/streams.json",
   "dashSmil": "https://link.theplatform.com/s/dJ5BDC/media/guid/2198311517/{id}?format=SMIL&formats=MPEG-DASH&assetTypes={types}",
-  "dashAssetTypes": ["DASH_CENC", "DASH_CENC_PRECON"]
+  "dashAssetTypes": [
+   "DASH_CENC",
+   "DASH_CENC_PRECON"
+  ]
  }
 }

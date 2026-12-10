@@ -41,6 +41,7 @@ import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist;
 import com.goomero.cleartv.Panel;
 import com.goomero.cleartv.R;
 import com.goomero.cleartv.Ui;
+import com.goomero.cleartv.state.Tune;
 
 import java.io.IOException;
 import java.text.DateFormat;
@@ -94,6 +95,7 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
     private DateFormat timeFmt;
 
     private ExoPlayer player;
+    private String plutoError;
     private List<PlutoApi.Channel> channels = Collections.emptyList();
     private final HashMap<String, PlutoApi.Channel> byId = new HashMap<>();
     private List<PlutoApi.Category> categories = Collections.emptyList();
@@ -101,7 +103,10 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
     private String categoryId = "";
     private PlutoApi.Channel playing;
     private boolean guideMode = true;
-    private boolean retried;
+    private final Tune tuneState = new Tune();
+    /** A tune that arrived before the player existed (the guide can open before {@link #onStart}). */
+    private PlutoApi.Channel pendingTune;
+    private boolean pendingHover;
     private com.goomero.cleartv.tv.StallWatchdog watchdog;
     /** Behind-live-window recoveries in the last minute (more than a few means something else is wrong). */
     private int blwCount;
@@ -215,7 +220,7 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
         LinearLayout kickerRow = new LinearLayout(c);
         kickerRow.setOrientation(LinearLayout.HORIZONTAL);
         kickerRow.setGravity(Gravity.CENTER_VERTICAL);
-        kickerRow.addView(Ui.oneLine(Ui.kicker(c, "Pluto TV · Live", 11, Ui.SOFT)),
+        kickerRow.addView(Ui.oneLine(Ui.kicker(c, "Pluto TV · Live ads stay", 11, Ui.SOFT)),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         TextView keysHint = Ui.oneLine(Ui.kicker(c, "HOLD OK · MENU   ▶▶ · FAVORITE", 11, Ui.SOFT));
         LinearLayout.LayoutParams khl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -584,6 +589,7 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
 
                     @Override
                     public void giveUp() {
+                        logPlayback("stall");
                         showStatus(getString(R.string.pluto_unavailable));
                     }
 
@@ -600,7 +606,7 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
                 // a short rebuffer while a channel plays shows nothing; a tune or a longer one shows "Tuning"
                 boolean now = quiet.onState(state);
                 if (state == Player.STATE_READY) {
-                    retried = false;
+                    tuneState.noteReady();
                     hideStatus();
                 } else if (state == Player.STATE_BUFFERING && now) {
                     showStatus(getString(R.string.pluto_tuning));
@@ -615,7 +621,8 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
 
             @Override
             public void onPlayerError(PlaybackException error) {
-                Log.w(TAG, "playback error " + error.getErrorCodeName() + ": " + error.getMessage());
+                plutoError = error.getErrorCodeName();
+                Log.w(TAG, "playback error " + plutoError + ": " + error.getMessage());
                 // fell out of the live window (a long stall or pause): back to the live edge of the same playlist,
                 // no new session and no "unavailable" (a few times a minute at most, then the normal recovery)
                 if (com.goomero.cleartv.tv.StallWatchdog.isBehindLiveWindow(error) && player != null) {
@@ -625,6 +632,7 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
                         blwCount = 0;
                     }
                     if (++blwCount <= 3) {
+                        plutoError = null;
                         Log.i(TAG, "behind the live window: back to the live edge");
                         quiet.reset();
                         player.seekToDefaultPosition();
@@ -720,29 +728,54 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
         return false;
     }
 
-    /** First failure: new session and tune again. Second: tell the user. */
+    private void logPlayback(String code) {
+        double pos = 0;
+        if (player != null) pos = player.getCurrentPosition() / 1000.0;
+        String id = playing == null ? "" : playing.id;
+        String name = playing == null ? "" : playing.name;
+        com.goomero.cleartv.tv.PlaybackLog.event(this, code, id, name, pos, 0, "live", false, false, null,
+                com.goomero.cleartv.tv.Quality.codecOf(player));
+    }
+
+    /** First failure: new session and tune again. Second: tell the user. The retry is spent only after the boot works. */
     private void recover() {
-        if (playing == null) return;
-        if (retried) {
+        if (playing == null || player == null) return;
+        final int gen = tuneState.beginRecover();
+        if (gen < 0) {
+            logPlayback(plutoError == null ? "stall" : plutoError);
+            plutoError = null;
             showStatus(getString(R.string.pluto_unavailable));
             return;
         }
-        retried = true;
+        if (gen == 0) return;
         final PlutoApi.Channel c = playing;
         showStatus(getString(R.string.pluto_tuning));
         io.execute(new Runnable() {
             @Override
             public void run() {
+                final PlutoApi.Session s;
                 try {
-                    api.session(true);
+                    s = api.session(true);
                 } catch (IOException e) {
-                    showStatus(getString(R.string.pluto_offline));
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!tuneState.accept(gen)) return;
+                            tuneState.recoverFailed(gen);
+                            showStatus(getString(R.string.pluto_offline));
+                        }
+                    });
                     return;
                 }
                 main.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (isPlaying(c)) tune(playing, hoverTuned);
+                        if (!tuneState.accept(gen) || player == null || !isPlaying(c)) return;
+                        tuneState.recoverBooted(gen);
+                        player.setMediaItem(MediaItem.fromUri(PlutoApi.streamUrl(s, c.id)));
+                        player.prepare();
+                        player.play();
+                        tuneState.playing(gen);
                     }
                 });
             }
@@ -760,6 +793,7 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
     private void reloadLive(final boolean freshSession) {
         if (player == null || playing == null) return;
         final PlutoApi.Channel c = playing;
+        final int gen = tuneState.beginSame();
         if (quiet != null) quiet.reset();
         showStatus(getString(R.string.pluto_tuning));
         io.execute(new Runnable() {
@@ -775,10 +809,12 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
                 main.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (player == null || !isPlaying(c)) return;
+                        if (!tuneState.accept(gen) || player == null || !isPlaying(c)) return;
+                        tuneState.preparing(gen);
                         player.setMediaItem(MediaItem.fromUri(PlutoApi.streamUrl(s, c.id)));
                         player.prepare();
                         player.play();
+                        tuneState.playing(gen);
                     }
                 });
             }
@@ -814,9 +850,14 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
     }
 
     private void tune(final PlutoApi.Channel c, boolean hover) {
-        if (player == null) return;
+        if (player == null) {
+            pendingTune = c;
+            pendingHover = hover;
+            return;
+        }
+        pendingTune = null;
         com.goomero.cleartv.tv.StartTrace.begin("pluto", android.os.SystemClock.uptimeMillis());
-        if (!isPlaying(c)) retried = false;
+        final int gen = tuneState.begin(c.id, !isPlaying(c));
         if (watchdog != null) watchdog.reset();
         if (quiet != null) quiet.reset();
         playing = c;
@@ -843,11 +884,13 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
                 main.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (player == null || !isPlaying(c)) return;
+                        if (!tuneState.accept(gen) || player == null || !isPlaying(c)) return;
                         com.goomero.cleartv.tv.StartTrace.mark("session ready, preparing " + c.name);
+                        tuneState.preparing(gen);
                         player.setMediaItem(MediaItem.fromUri(PlutoApi.streamUrl(s, c.id)));
                         player.prepare();
                         player.play();
+                        tuneState.playing(gen);
                     }
                 });
             }
@@ -855,11 +898,23 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
     }
 
     private void zap(int delta) {
-        if (rows.isEmpty()) return;
-        int i = playing != null ? rows.indexOf(playing) : -1;
-        int n = ((i < 0 ? 0 : i + delta) % rows.size() + rows.size()) % rows.size();
-        tune(rows.get(n));
-        guide.setRows(rows, rows.get(n).id);
+        java.util.List<PlutoApi.Channel> list = rows;
+        String id = playing == null ? null : playing.id;
+        int i = Tune.indexOf(channelIds(list), id);
+        if (i < 0) {
+            list = channels;
+            i = Tune.indexOf(channelIds(list), id);
+        }
+        if (list.isEmpty() || i < 0) return;
+        int n = Math.floorMod(i + delta, list.size());
+        tune(list.get(n));
+        guide.setRows(rows, list.get(n).id);
+    }
+
+    private static java.util.List<String> channelIds(java.util.List<PlutoApi.Channel> list) {
+        java.util.ArrayList<String> ids = new java.util.ArrayList<String>();
+        for (PlutoApi.Channel c : list) ids.add(c.id);
+        return ids;
     }
 
     private void showStatus(final String s) {
@@ -1304,13 +1359,20 @@ public final class PlutoActivity extends Activity implements GuideView.Listener 
         super.onStart();
         started = true;
         createPlayer();
-        if (playing != null) tune(playing);
+        if (pendingTune != null) {
+            PlutoApi.Channel c = pendingTune;
+            boolean hover = pendingHover;
+            pendingTune = null;
+            tune(c, hover);
+        } else if (playing != null) tune(playing);
         else tuneInitial();
     }
 
     @Override
     protected void onStop() {
         started = false;
+        tuneState.invalidate();
+        pendingTune = null;
         if (watchdog != null) watchdog.stop();
         if (quiet != null) quiet.release();
         // give the decoder and buffers back while in the background; the channel is tuned again on return

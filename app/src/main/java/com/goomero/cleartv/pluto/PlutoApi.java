@@ -104,6 +104,17 @@ public final class PlutoApi {
             this.categories = categories;
         }
 
+        /** Same station, even when a refreshed guide built a new object. */
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof Channel && id.equals(((Channel) o).id);
+        }
+
+        @Override
+        public int hashCode() {
+            return id.hashCode();
+        }
+
         Program at(long t) {
             for (Program p : programs) if (p.start <= t && t < p.stop) return p;
             return null;

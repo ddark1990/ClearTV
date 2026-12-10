@@ -206,6 +206,27 @@
               },
               {
                 "type": "row",
+                "data": "service:paramount",
+                "title": "Paramount+",
+                "margin": [
+                  0,
+                  14,
+                  0,
+                  0
+                ],
+                "gap": 18,
+                "card": {
+                  "width": 220,
+                  "radius": 4,
+                  "label": "focused"
+                },
+                "effect": {
+                  "scale": 1.08,
+                  "ring": false
+                }
+              },
+              {
+                "type": "row",
                 "data": "service:tubi",
                 "title": "Tubi",
                 "margin": [
@@ -229,27 +250,6 @@
                 "type": "row",
                 "data": "service:pluto",
                 "title": "Pluto TV",
-                "margin": [
-                  0,
-                  14,
-                  0,
-                  0
-                ],
-                "gap": 18,
-                "card": {
-                  "width": 220,
-                  "radius": 4,
-                  "label": "focused"
-                },
-                "effect": {
-                  "scale": 1.08,
-                  "ring": false
-                }
-              },
-              {
-                "type": "row",
-                "data": "service:paramount",
-                "title": "Paramount+",
                 "margin": [
                   0,
                   14,

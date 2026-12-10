@@ -189,30 +189,30 @@ public final class SettingsActivity extends Activity {
             public String value() { return null; }
             public void onClick() { startActivity(new android.content.Intent(SettingsActivity.this, com.goomero.cleartv.tv.SignInAllActivity.class)); }
         });
-        for (final String[] svc : new String[][]{{"youtube", "YouTube"}, {"tubi", "Tubi"}, {"prime", "Prime Video"}, {"paramount", "Paramount+"}, {"pluto", "Pluto TV"}}) {
+        for (final Services.Service svc : Services.ALL) {
             LinearLayout accountRow = add(new Row() {
                 public String label() {
-                    return com.goomero.cleartv.tv.Accounts.signedIn(SettingsActivity.this, svc[0])
-                            ? svc[1] + " · " + com.goomero.cleartv.tv.Accounts.label(SettingsActivity.this, svc[0]) + " (OK to sign out)"
-                            : svc[1] + " · sign in with your account";
+                    return com.goomero.cleartv.tv.Accounts.signedIn(SettingsActivity.this, svc.id)
+                            ? svc.name + " · " + com.goomero.cleartv.tv.Accounts.label(SettingsActivity.this, svc.id) + " (OK to sign out)"
+                            : svc.name + " · sign in with your account";
                 }
                 public String value() {
-                    return com.goomero.cleartv.tv.Accounts.signedIn(SettingsActivity.this, svc[0]) ? "Signed in" : "Sign in";
+                    return com.goomero.cleartv.tv.Accounts.signedIn(SettingsActivity.this, svc.id) ? "Signed in" : "Sign in";
                 }
-                public void onClick() { account(svc[0], svc[1]); }
+                public void onClick() { account(svc.id, svc.name); }
             });
-            accountRow.addView(avatar(svc[0], svc[1]), 0);
-            if (!svc[0].equals("pluto") && com.goomero.cleartv.tv.Accounts.signedIn(this, svc[0])) {
-                final com.goomero.cleartv.tv.Source src = com.goomero.cleartv.tv.Source.create(this, svc[0]);
+            accountRow.addView(avatar(svc.id, svc.name), 0);
+            if (!svc.id.equals("pluto") && com.goomero.cleartv.tv.Accounts.signedIn(this, svc.id)) {
+                final com.goomero.cleartv.tv.Source src = com.goomero.cleartv.tv.Source.create(this, svc.id);
                 if (src.hasProfiles()) add(new Row() {
                     public String label() {
                         String who = src.profileName();
-                        return "   " + svc[1] + " profile" + (who.isEmpty() ? "" : " · " + who) + " (OK to switch)";
+                        return "   " + svc.name + " profile" + (who.isEmpty() ? "" : " · " + who) + " (OK to switch)";
                     }
                     public String value() { return "Switch"; }
                     public void onClick() {
                         startActivity(new android.content.Intent(SettingsActivity.this, com.goomero.cleartv.tv.ServiceActivity.class)
-                                .putExtra(com.goomero.cleartv.tv.ServiceActivity.EXTRA_SERVICE, svc[0])
+                                .putExtra(com.goomero.cleartv.tv.ServiceActivity.EXTRA_SERVICE, svc.id)
                                 .putExtra(com.goomero.cleartv.tv.ServiceActivity.EXTRA_PROFILES, true));
                     }
                 });
@@ -239,12 +239,12 @@ public final class SettingsActivity extends Activity {
 
         section("Services status");
         final long checked = com.goomero.cleartv.tv.HealthCheck.lastRun(this);
-        for (final String[] svc : new String[][]{{"youtube", "YouTube"}, {"tubi", "Tubi"}, {"prime", "Prime Video"}, {"paramount", "Paramount+"}, {"pluto", "Pluto TV"}}) {
-            final com.goomero.cleartv.tv.HealthCheck.Status st = com.goomero.cleartv.tv.HealthCheck.status(this, svc[0]);
+        for (final Services.Service svc : Services.ALL) {
+            final com.goomero.cleartv.tv.HealthCheck.Status st = com.goomero.cleartv.tv.HealthCheck.status(this, svc.id);
             add(new Row() {
                 public String label() {
-                    if (checked == 0) return svc[1] + " · not checked yet";
-                    return svc[1] + (st.ok() ? " · working" : " · not responding: " + st.failure) + "\nChecked " + when(checked);
+                    if (checked == 0) return svc.name + " · not checked yet";
+                    return svc.name + (st.ok() ? " · working" : " · not responding: " + st.failure) + "\nChecked " + when(checked);
                 }
                 public String value() { return checked == 0 ? "–" : st.ok() ? "OK" : "Problem"; }
                 public void onClick() { checkServicesNow(); }
@@ -268,6 +268,22 @@ public final class SettingsActivity extends Activity {
         });
 
         section(getString(R.string.sec_watching));
+        add(new Row() {
+            public String label() {
+                return "Avoid AV1 on YouTube"
+                        + "\nYouTube plays in VP9 or H.264 instead of AV1. On by default; turn it off to compare.";
+            }
+            public String value() { return onOff(prefs.avoidAv1()); }
+            public void onClick() { prefs.setAvoidAv1(!prefs.avoidAv1()); }
+        });
+        add(new Row() {
+            public String label() {
+                return "Prefer H.264 on YouTube"
+                        + "\nYouTube plays in H.264 instead of VP9. Off by default.";
+            }
+            public String value() { return onOff(prefs.preferH264()); }
+            public void onClick() { prefs.setPreferH264(!prefs.preferH264()); }
+        });
         add(new Row() {
             public String label() { return "Autoplay next"; }
             public String value() { return onOff(com.goomero.cleartv.tv.PlayerChrome.autoplayNext(SettingsActivity.this)); }

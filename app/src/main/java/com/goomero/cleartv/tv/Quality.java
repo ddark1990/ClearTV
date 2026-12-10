@@ -151,6 +151,17 @@ public final class Quality {
         Log.i(TAG, "apply " + shortLabel(q) + " max " + maxW + "x" + maxH + (flush ? " (flushed)" : ""));
     }
 
+    /** Mime and codec string of the playing video, or empty. */
+    public static String codecOf(ExoPlayer p) {
+        Format f = selectedVideo(p);
+        if (f == null) return "";
+        String mime = f.sampleMimeType == null ? "" : f.sampleMimeType;
+        String codecs = f.codecs == null ? "" : f.codecs;
+        if (mime.isEmpty()) return codecs;
+        if (codecs.isEmpty()) return mime;
+        return mime + " " + codecs;
+    }
+
     /** The playing video rendition, or null. */
     public static Format selectedVideo(ExoPlayer p) {
         if (p == null) return null;

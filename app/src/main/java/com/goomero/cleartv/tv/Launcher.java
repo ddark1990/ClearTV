@@ -120,13 +120,18 @@ public final class Launcher {
                 public void run() {
                     PlayerChrome.Target t = chrome.target();
                     if (t.isLive()) return;
-                    final long pos = t.positionMs(), dur = t.durationMs();
+                    final long pos = chrome.logicalPosition(), dur = t.durationMs();
                     IO.execute(new Runnable() {
                         @Override
                         public void run() {
                             Library.record(a, serviceId, item, pos, dur);
+                            // a video opened from a link has no title yet: the sources keep what they are given
+                            Item full = pos < 30_000 ? item : Library.resolve(serviceId, item);
+                            if (full == null) full = item;
                             try {
-                                Source.create(a, serviceId).noteWatch(item, pos, dur);
+                                Source src = Source.create(a, serviceId);
+                                src.markWatched(full, pos);
+                                src.noteWatch(full, pos, dur);
                             } catch (IllegalArgumentException ignored) {
                                 // a service without a native screen keeps the position only
                             }

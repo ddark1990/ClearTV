@@ -182,13 +182,13 @@ public final class HoverPreview {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("Chrome/(\\d+)").matcher(s.getUserAgentString());
-        String chrome = m.find() ? m.group(1) : "120";
-        s.setUserAgentString("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + chrome + ".0.0.0 Safari/537.36");
-        WebActivity.applyUaMetadata(s, true, chrome);
+        // YouTube's embed gets the WebView's own agent and client hints, as in the player (a desktop agent on an
+        // Android WebView does not match what the page can see)
         web.addJavascriptInterface(blocker.new Bridge(), blocker.bridgeName);
         if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT)) {
             java.util.Set<String> yt = new java.util.HashSet<>(java.util.Arrays.asList("https://www.youtube.com", "https://www.youtube-nocookie.com"));
+            androidx.webkit.WebViewCompat.addDocumentStartJavaScript(web,
+                    WebActivity.ytAv1Script(app.prefs().avoidAv1(), app.prefs().preferH264()), yt);
             androidx.webkit.WebViewCompat.addDocumentStartJavaScript(web, AdGuardJs.script(blocker.bridgeName), yt);
             // just the picture: the same rule that hides the embed's title bar, buttons and spinners in the player
             androidx.webkit.WebViewCompat.addDocumentStartJavaScript(web, WebActivity.BARE_VIDEO, yt);

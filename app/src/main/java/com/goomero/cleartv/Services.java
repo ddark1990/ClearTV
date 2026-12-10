@@ -70,16 +70,17 @@ final class Services {
             new Service("youtube", "YouTube", "https://www.youtube.com/tv", Prefs.UA_TV, Prefs.NAV_KEYS,
                     concat(new String[]{"youtube.com", "youtu.be"}, GOOGLE_SIGN_IN),
                     "www.youtube.com", "Home, search, channels", com.goomero.cleartv.tv.ServiceActivity.class),
+            new Service("paramount", "Paramount+", "https://www.paramountplus.com/", Prefs.UA_DESKTOP, Prefs.NAV_FOCUS,
+                    new String[]{"paramountplus.com", "pplusstatic.com", "cbsig.net"}, "www.paramountplus.com",
+                    "Movies, shows & live", com.goomero.cleartv.tv.ServiceActivity.class),
+            // Tubi and Pluto TV are last, and they carry the live-ads note
+            new Service("tubi", "Tubi", "https://tubitv.com/home", Prefs.UA_DESKTOP, Prefs.NAV_FOCUS,
+                    new String[]{"tubitv.com", "tubi.tv"}, "tubitv.com", "Free movies & TV",
+                    com.goomero.cleartv.tv.ServiceActivity.class),
             // native guide and player (pluto/PlutoActivity); the website is never shown
             new Service("pluto", "Pluto TV", "https://pluto.tv/live-tv", Prefs.UA_DESKTOP, Prefs.NAV_FOCUS,
                     new String[]{"pluto.tv"}, "pluto.tv", "Live TV · native guide",
                     com.goomero.cleartv.pluto.PlutoActivity.class),
-            new Service("tubi", "Tubi", "https://tubitv.com/home", Prefs.UA_DESKTOP, Prefs.NAV_FOCUS,
-                    new String[]{"tubitv.com", "tubi.tv"}, "tubitv.com", "Free movies & TV",
-                    com.goomero.cleartv.tv.ServiceActivity.class),
-            new Service("paramount", "Paramount+", "https://www.paramountplus.com/", Prefs.UA_DESKTOP, Prefs.NAV_FOCUS,
-                    new String[]{"paramountplus.com", "pplusstatic.com", "cbsig.net"}, "www.paramountplus.com",
-                    "Movies, shows & live", com.goomero.cleartv.tv.ServiceActivity.class),
     };
 
     private Services() {}

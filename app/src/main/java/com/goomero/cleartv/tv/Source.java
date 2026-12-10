@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -169,6 +170,62 @@ public abstract class Source {
      */
     public void noteWatch(Item it, long posMs, long durMs) {}
 
+    // ------------------------------------------------------------------------- seen-history
+
+    /** Each service's seen-history, shared by every Source object of that service in this process. */
+    private static final Map<String, Seen> SEEN = new HashMap<>();
+
+    /** This service's seen-history (loaded once from its preferences). */
+    protected final Seen seen() {
+        synchronized (SEEN) {
+            Seen s = SEEN.get(id());
+            if (s == null) {
+                Seen.Tune t = new Seen.Tune();
+                t.halfLifeHours = Config.d("seen.halfLifeHours", t.halfLifeHours);
+                t.watched = Config.d("seen.watched", t.watched);
+                t.max = Config.i("seen.max", t.max);
+                s = Seen.parse(prefs.getString("seen_log", ""), t);
+                SEEN.put(id(), s);
+            }
+            return s;
+        }
+    }
+
+    /** Writes the seen-history back (after a row was built or a watch noted). */
+    protected final void saveSeen() {
+        prefs.edit().putString("seen_log", seen().serialize()).apply();
+    }
+
+    /** How many recommendation pages were built for this service: each one rotates seeds, searches and ties. */
+    protected final int nextVisit(String key) {
+        synchronized (SEEN) {
+            int v = prefs.getInt(key, 0);
+            prefs.edit().putInt(key, v + 1).apply();
+            return v;
+        }
+    }
+
+    /**
+     * Seen-history keys of a tile: the title (one show's seasons count as one) and its show. YouTube uses the video
+     * id and the channel instead.
+     */
+    protected String[] seenKeys(Item it) {
+        if (it == null) return new String[0];
+        String t = "t:" + Similar.titleKey(it.title);
+        if (it.channel != null && !it.channel.title.isEmpty()) return new String[]{t, "t:" + Similar.titleKey(it.channel.title)};
+        return new String[]{t};
+    }
+
+    /** A real watch of at least 30 s (the player's progress save): each {@link #seenKeys} entry counts as watched. */
+    public final void markWatched(Item it, long posMs) {
+        if (it == null || posMs < 30_000) return;
+        String[] keys = seenKeys(it);
+        if (keys.length == 0 || seen().wasWatched(keys[0])) return;
+        long now = System.currentTimeMillis();
+        for (String k : keys) seen().watched(k, now);
+        saveSeen();
+    }
+
     /** The service's own similar titles for the tile (background thread). */
     public Item.Page similar(Item it) throws IOException {
         throw new IOException(name() + " has no similar titles.");
@@ -188,22 +245,27 @@ public abstract class Source {
     }
 
     /**
-     * One grid of similar titles that favours new titles: the source tile, its show and repeats are left out,
-     * one tile per title (a show's seasons, versions and live channel count as one), and at most two tiles of the
-     * source's own show or film series, placed last. An empty page says so.
+     * "More like this" for a title service, split in two: <b>More like this title</b> (the nearest titles of any
+     * kind) and <b>Similar shows</b> (series, the closest thing these services have to a channel), then the rest
+     * as a grid. {@code found} is best first. The source title, its show and repeats are left out (one tile per
+     * title; the source's own show at most twice, last). Titles shown on earlier visits or watched are pushed down
+     * by the seen-history and near-equal ones reshuffle each visit, so the rows change; the front of each row is
+     * recorded as shown. An empty page says so.
      */
-    protected static Item.Page similarPage(Item of, List<Item> found, String name) {
+    protected Item.Page similarPage(Item of, List<Item> found) {
+        String name = name();
         Item.Page p = new Item.Page();
-        java.util.Set<String> seen = new java.util.HashSet<>();
-        seen.add(of.id);
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        ids.add(of.id);
         String showId = of.channel != null && !of.channel.id.isEmpty() ? of.channel.id : null;
-        if (showId != null) seen.add(showId);
+        if (showId != null) ids.add(showId);
         String self = Similar.titleKey(of.title);
         String show = of.channel != null && !of.channel.title.isEmpty() ? Similar.titleKey(of.channel.title) : null;
         java.util.Set<String> titles = new java.util.HashSet<>();
-        List<Item> fresh = new java.util.ArrayList<>(), same = new java.util.ArrayList<>();
+        final List<Item> fresh = new java.util.ArrayList<>();
+        List<Item> same = new java.util.ArrayList<>();
         for (Item x : found) {
-            if (x == null || !seen.add(x.id)) continue;
+            if (x == null || !ids.add(x.id)) continue;
             String k = Similar.titleKey(x.title);
             if (k.equals(self) || k.equals(show)) {
                 if (same.size() < 2) same.add(x);
@@ -211,16 +273,91 @@ public abstract class Source {
                 fresh.add(x);
             }
         }
-        List<Item> keep = new java.util.ArrayList<>(fresh);
-        keep.addAll(same);
-        if (keep.isEmpty()) {
+        if (fresh.isEmpty() && same.isEmpty()) {
             p.empty = name + " lists nothing similar for this title.";
             return p;
         }
-        String label = of.channel != null && !of.channel.title.isEmpty() && of.kind == Item.VIDEO ? of.channel.title : of.title;
-        p.shelves.add(new Item.Shelf("More like " + label, keep));
-        p.grid = 0;
+        final long now = System.currentTimeMillis();
+        int visit = nextVisit("similar_visit");
+        final java.util.Map<Item, Integer> rank = new java.util.IdentityHashMap<>();
+        for (int i = 0; i < fresh.size(); i++) rank.put(fresh.get(i), i);
+        List<Item> ordered = seen().order(fresh, new Seen.Keyed<Item>() {
+            @Override
+            public String key(Item x) {
+                return "t:" + Similar.titleKey(x.title);
+            }
+
+            @Override
+            public double score(Item x) {
+                return 1.0 / (1 + 0.08 * rank.get(x));
+            }
+        }, now, Config.d("seen.strength", 1.2), Config.d("seen.spread", 0.3), visit);
+        int maxFirst = Config.i("similar.titleRow", 16);
+        int series = countKind(ordered, Item.SERIES), other = ordered.size() - series;
+        List<Item> first = new java.util.ArrayList<>(), shows = new java.util.ArrayList<>(), rest = new java.util.ArrayList<>();
+        if (series >= 3 && other >= 3) {
+            // films and episodes lead the first row, the shows get their own
+            for (Item x : ordered) {
+                if (x.kind == Item.SERIES) (shows.size() < 20 ? shows : rest).add(x);
+                else (first.size() < maxFirst ? first : rest).add(x);
+            }
+        } else if (series >= 10) {
+            // nearly all shows: the closest few lead, the next ones are the shows row
+            for (Item x : ordered) {
+                if (first.size() < 8) first.add(x);
+                else if (shows.size() < 16) shows.add(x);
+                else rest.add(x);
+            }
+        } else {
+            for (Item x : ordered) (first.size() < maxFirst ? first : rest).add(x);
+        }
+        if (first.isEmpty()) {
+            first.addAll(shows);
+            shows.clear();
+        }
+        if (rest.isEmpty()) first.addAll(same);
+        else rest.addAll(same);
+        p.shelves.add(new Item.Shelf("More like this title", first));
+        if (!shows.isEmpty()) p.shelves.add(new Item.Shelf("Similar shows", shows));
+        if (!rest.isEmpty()) p.shelves.add(new Item.Shelf("More titles like " + (of.kind == Item.VIDEO && show != null ? of.channel.title : of.title), rest));
+        p.grid = p.shelves.size() - 1;
+        for (int i = 0; i < first.size() && i < 8; i++) seen().shown("t:" + Similar.titleKey(first.get(i).title), now);
+        for (int i = 0; i < shows.size() && i < 6; i++) seen().shown("t:" + Similar.titleKey(shows.get(i).title), now);
+        saveSeen();
         return p;
+    }
+
+    private static int countKind(List<Item> l, int kind) {
+        int n = 0;
+        for (Item x : l) if (x.kind == kind) n++;
+        return n;
+    }
+
+    /**
+     * {@code n} entries of {@code pool} starting at a place that moves with {@code visit}, so successive pages
+     * widen from different titles; the first entry is always kept when {@code keepFirst}.
+     */
+    static <T> List<T> rotate(List<T> pool, int n, int visit, boolean keepFirst) {
+        if (pool == null || pool.isEmpty() || n <= 0) return new java.util.ArrayList<T>();
+        if (pool.size() <= n) return new java.util.ArrayList<T>(pool);
+        return rotate(pool, n, visit, keepFirst ? 1 : 0);
+    }
+
+    /**
+     * As {@link #rotate(List, int, int, boolean)}, keeping the first {@code keep} entries on every visit and
+     * rotating only the rest. {@code keep} of 2 leaves the two strongest seeds in place.
+     */
+    static <T> List<T> rotate(List<T> pool, int n, int visit, int keep) {
+        List<T> out = new java.util.ArrayList<>();
+        if (pool == null || pool.isEmpty() || n <= 0) return out;
+        int head = Math.max(0, Math.min(keep, Math.min(n, pool.size())));
+        for (int i = 0; i < head; i++) out.add(pool.get(i));
+        if (out.size() >= n || head >= pool.size()) return out;
+        int span = pool.size() - head;
+        int take = n - out.size();
+        int start = Math.floorMod(visit * Math.max(1, take), span);
+        for (int i = 0; out.size() < n && i < span; i++) out.add(pool.get(head + (start + i) % span));
+        return out;
     }
 
     /**

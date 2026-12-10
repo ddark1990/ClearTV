@@ -20,7 +20,7 @@ import java.util.Map;
 public final class HealthCheck {
     private static final String TAG = "CTV.Health";
     private static final long EVERY_MS = 12 * 3600_000L;
-    public static final String[] SERVICES = {"prime", "youtube", "pluto", "tubi", "paramount"};
+    public static final String[] SERVICES = {"prime", "youtube", "paramount", "tubi", "pluto"};
 
     /** One service's last result. */
     public static final class Status {

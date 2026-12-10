@@ -166,7 +166,8 @@ final class RailHome extends HomeBase {
         bKicker.setText("SERVICE");
         bTitle.setText(s.name);
         String n = notices.get(s.id);
-        bDesc.setText(n != null ? n : s.tagline + " · OK opens it, hold OK for options");
+        String note = AdsNote.of(s.id);
+        bDesc.setText(n != null ? n : s.tagline + (note == null ? "" : "  ·  " + note) + " · OK opens it, hold OK for options");
     }
 
     private void cardBanner(HomeView.Card card) {
@@ -276,6 +277,7 @@ final class RailHome extends HomeBase {
         logo.setBackground(Ui.rounded(0, Ui.dp(c, 10)));
         logo.setClipToOutline(true);
         if (icons.bind(logo, s.iconKey)) plate.addView(logo, new FrameLayout.LayoutParams(Ui.dp(c, 52), Ui.dp(c, 52), Gravity.CENTER));
+        addAdsMark(plate, s.id);
         v.addView(plate, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView t = Ui.oneLine(Ui.text(c, s.name, 14, Ui.TEXT));
         t.setPadding(Ui.dp(c, Ui.S_HALF), 0, 0, 0);

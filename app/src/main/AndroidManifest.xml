@@ -127,6 +127,15 @@
             android:exported="false"
             android:screenOrientation="landscape" />
 
+        <!-- adb: am broadcast -a com.goomero.cleartv.DUMP_PLAYBACK_LOG -n com.goomero.cleartv/.PlaybackLogDumpReceiver -->
+        <receiver
+            android:name=".PlaybackLogDumpReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.goomero.cleartv.DUMP_PLAYBACK_LOG" />
+            </intent-filter>
+        </receiver>
+
         <!-- hands the verified update APK (cache/updates/) to the package installer, read-only, per-grant -->
         <provider
             android:name="androidx.core.content.FileProvider"

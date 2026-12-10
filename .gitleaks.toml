@@ -1,22 +1,39 @@
-# gitleaks config for ClearTV (run: gitleaks dir . --config .gitleaks.toml).
-# Default rules stay on. Each allowlist below is scoped to one rule AND one path AND
-# (except third-party filter lists) one exact value, so nothing else is silenced.
+# gitleaks config for ClearTV.
+# gitleaks 8.24 reads one global [allowlist] and per-rule [[rules.allowlists]].
+# A root [[allowlists]] table is ignored, so these exceptions are attached to the
+# default rules they apply to (useDefault keeps every other rule). condition AND
+# means the path and the exact value both have to match. Anything else still fails the scan.
 title = "ClearTV"
 
 [extend]
 useDefault = true
 
-# Third-party filter lists (uBlock Origin, AdGuard, EasyList...) contain hashes and
-# tokens that look like keys; they are public upstream data, not ClearTV secrets.
-[[allowlists]]
-description = "third-party filter lists in filters-src/"
-targetRules = ["generic-api-key", "sourcegraph-access-token"]
-paths = ['''^filters-src/[^/]+\.txt$''']
-
-# The YouTube TV app's public OAuth device-flow client (ships in every YouTube TV app).
-[[allowlists]]
-description = "YouTube TV public OAuth client id/secret"
-targetRules = ["generic-api-key", "gcp-api-key"]
+[[rules]]
+id = "generic-api-key"
+[[rules.allowlists]]
+description = "YouTube TV public device-flow client secret. It ships in the YouTube TV app and is not a ClearTV credential."
 condition = "AND"
-paths = ['''^app/src/main/java/com/goomero/cleartv/tv/YouTubeSource\.java$''', '''^app/src/main/assets/config\.json$''']
-regexes = ['''^SboVhoG9s0rNafixCSGGKXAT$''', '''^861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68\.apps\.googleusercontent\.com$''']
+paths = [
+  '''^app/src/main/assets/config\.json$''',
+  '''^app/src/main/java/com/goomero/cleartv/tv/YouTubeSource\.java$''',
+]
+regexes = ['''^SboVhoG9s0rNafixCSGGKXAT$''']
+
+[[rules.allowlists]]
+description = "Two uBlock badware filter rules whose pattern is /config?key=<uuid>. They are match patterns from the upstream list, not credentials."
+condition = "AND"
+paths = ['''^filters-src/ubo-badware\.txt$''']
+regexes = [
+  '''^6922a2c8-d1e9-43be-b201-749543d28fe1$''',
+  '''^d35e161b-abb4-4949-b523-003165d250bb$''',
+]
+
+[[rules.allowlists]]
+description = "Three uBlock cookie rules that set a site's CookieHub consent cookie. The 64-character token inside the base64 cookie JSON comes from the upstream list; it is another site's public consent id, not a ClearTV credential."
+condition = "AND"
+paths = ['''^filters-src/ubo-cookies\.txt$''']
+regexes = [
+  '''^S6jSZxnkYqnPhCj7t1nDxIydNvmlV1ckf7TzupazD5Efhf6y1N9Xv1vwzsfyQrD1$''',
+  '''^R5OpEEMMA1fXbPpvUgdgnnO4dN22Lz0PS3vj04OGGdZSrGvEoFVZQVJTJIT4IQmV$''',
+  '''^DlIieo75BZcnlT5xyOFceiExr6gYTNj8cAWz9gUAoHOZFK8r4ir06bb8S6Cn9g4l$''',
+]

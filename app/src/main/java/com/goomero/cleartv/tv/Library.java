@@ -83,6 +83,123 @@ public final class Library {
         }
     }
 
+    // ------------------------------------------------------------------------------- missing details
+
+    private static final java.util.Map<String, Item> RESOLVED = new java.util.HashMap<>();
+
+    /** The thumbnail YouTube keeps for every video id. */
+    public static String thumb(String id) {
+        return "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
+    }
+
+    private static boolean ytVideo(String service, Item it) {
+        return "youtube".equals(service) && it != null && it.kind == Item.VIDEO && it.id.matches("[A-Za-z0-9_-]{6,20}");
+    }
+
+    /** A YouTube video with no title, or only the player's own name or a placeholder in its place. */
+    public static boolean blankTitle(Item it) {
+        String t = it == null ? "" : it.title.trim();
+        return t.isEmpty() || t.equalsIgnoreCase("YouTube") || t.equalsIgnoreCase("Title");
+    }
+
+    private static Item copy(Item it, String title, String subtitle, String image) {
+        Item n = new Item(it.kind, it.id, title, subtitle, image, it.badge, it.extra);
+        n.description = it.description;
+        n.service = it.service;
+        n.channel = it.channel;
+        n.progress = it.progress;
+        return n;
+    }
+
+    /** {@link #withThumb} for a YouTube video. */
+    public static Item withThumbOf(Item it) {
+        return withThumb("youtube", it);
+    }
+
+    /** The same video with its thumbnail filled in from its id (no network), or {@code it} when nothing is missing. */
+    static Item withThumb(String service, Item it) {
+        if (!ytVideo(service, it) || !it.image.isEmpty()) return it;
+        return copy(it, it.title, it.subtitle, thumb(it.id));
+    }
+
+    /**
+     * Title, channel and thumbnail of a YouTube video from its id (YouTube's oEmbed page; no sign-in). Returns the
+     * video as it was when nothing is missing, the completed copy when the lookup worked, or null when a title is
+     * missing and could not be found. Blocks on the network: never call it on the main thread.
+     */
+    public static Item resolve(String service, Item it) {
+        if (!ytVideo(service, it)) return it;
+        if (!blankTitle(it) && !it.image.isEmpty()) return it;
+        synchronized (RESOLVED) {
+            Item done = RESOLVED.get(it.id);
+            if (done != null) return done;
+        }
+        String title = it.title, sub = it.subtitle;
+        if (blankTitle(it)) {
+            title = "";
+            try {
+                String url = "https://www.youtube.com/oembed?format=json&url="
+                        + java.net.URLEncoder.encode("https://www.youtube.com/watch?v=" + it.id, "UTF-8");
+                JSONObject o = new JSONObject(new String(Http.get(url, new java.util.HashMap<String, String>()),
+                        java.nio.charset.StandardCharsets.UTF_8));
+                title = o.optString("title", "").trim();
+                if (sub.isEmpty()) sub = o.optString("author_name", "").trim();
+            } catch (java.io.IOException | JSONException | RuntimeException e) {
+                android.util.Log.w("CTV.Library", "no title for " + it.id + ": " + e.getMessage());
+            }
+            if (title.isEmpty()) return null;
+        }
+        Item full = copy(it, title, sub, it.image.isEmpty() ? thumb(it.id) : it.image);
+        synchronized (RESOLVED) {
+            RESOLVED.put(it.id, full);
+        }
+        return full;
+    }
+
+    /**
+     * Fills in saved entries that lost their title or thumbnail (a video opened from a link has neither): the
+     * thumbnail from the id, the title and channel from YouTube. Entries that cannot be completed stay as they are.
+     * Blocks on the network; true when something was repaired.
+     */
+    public static boolean repair(Context c) {
+        boolean changed = false;
+        for (String key : new String[]{"cw", "fav"}) {
+            List<Entry> list;
+            synchronized (Library.class) {
+                list = read(c, key);
+            }
+            boolean any = false;
+            List<Entry> out = new ArrayList<>();
+            for (Entry e : list) {
+                Item r = ytVideo(e.service, e.item) && blankTitle(e.item) ? resolve(e.service, e.item) : e.item;
+                if (r != null && r != e.item) {
+                    any = true;
+                    out.add(new Entry(e.service, r, e.positionMs, e.durationMs, e.at));
+                } else {
+                    out.add(e);
+                }
+            }
+            if (any) {
+                synchronized (Library.class) {
+                    // the lists can have moved while the lookups ran: apply the repairs to whatever is stored now
+                    List<Entry> now = read(c, key);
+                    for (int i = 0; i < now.size(); i++) {
+                        Entry n = now.get(i);
+                        for (Entry r : out) {
+                            if (r.service.equals(n.service) && r.item.id.equals(n.item.id) && r.item != n.item && !blankTitle(r.item)) {
+                                now.set(i, new Entry(n.service, r.item, n.positionMs, n.durationMs, n.at));
+                                break;
+                            }
+                        }
+                    }
+                    write(c, key, now);
+                }
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     // ----------------------------------------------------------------------------------- progress
 
     /** Records where playback of {@code it} stopped; finished titles leave Continue Watching. */
@@ -90,6 +207,11 @@ public final class Library {
         if (service == null || it == null || it.kind == Item.LIVE || it.kind == Item.CHANNEL) return;
         // a peek (or a player that is already gone) changes nothing
         if (posMs < MIN_MS) return;
+        // never keep a video without its title and thumbnail: fill them in from its id, or keep nothing
+        if (ytVideo(service, it)) {
+            it = resolve(service, it);
+            if (it == null) return;
+        }
         List<Entry> list = read(c, "cw");
         String key = service + "|" + it.id;
         for (int i = list.size() - 1; i >= 0; i--) {
@@ -220,6 +342,7 @@ public final class Library {
                 JSONObject o = a.getJSONObject(i);
                 Item it = fromJson(o.optJSONObject("item"));
                 if (it == null) continue;
+                it = withThumb(o.optString("svc"), it);
                 out.add(new Entry(o.optString("svc"), it, o.optLong("pos"), o.optLong("dur"), o.optLong("at")));
             }
         } catch (JSONException ignored) {

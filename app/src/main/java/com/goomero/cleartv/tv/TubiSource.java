@@ -291,11 +291,13 @@ final class TubiSource extends Source {
         });
         sim.add(first, 1.0);
         String self = Similar.titleKey(it.title);
-        List<String> seeds = new ArrayList<>();
+        // seeds rotate through the first dozen titles (the closest one always), so each visit widens differently
+        List<String> candidates = new ArrayList<>();
         for (Item x : first) {
-            if (seeds.size() >= Config.i("tubi.similar.seeds", 3)) break;
-            if (x.kind != Item.LIVE && !x.id.equals(id) && !Similar.titleKey(x.title).equals(self)) seeds.add(x.id);
+            if (candidates.size() >= 12) break;
+            if (x.kind != Item.LIVE && !x.id.equals(id) && !Similar.titleKey(x.title).equals(self)) candidates.add(x.id);
         }
+        List<String> seeds = rotate(candidates, Config.i("tubi.similar.seeds", 3), prefs.getInt("similar_visit", 0), true);
         java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(Math.max(1, seeds.size()));
         try {
             List<java.util.concurrent.Future<List<Item>>> fs = new ArrayList<>();
@@ -321,7 +323,7 @@ final class TubiSource extends Source {
         for (Similar.Group g : sim.ranked()) found.add(g.items.get(0));
         Log.i(TAG, "more like " + id + ": " + first.size() + " own + " + seeds.size() + " lists -> " + found.size()
                 + " titles in " + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
-        return similarPage(it, found, name());
+        return similarPage(it, found);
     }
 
     /** One title's related list (cms related). */

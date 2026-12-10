@@ -4,6 +4,8 @@ import android.content.Context;
 import android.util.JsonReader;
 import android.util.Log;
 
+import com.goomero.cleartv.state.SessionRecovery;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -897,18 +899,67 @@ final class PrimeSource extends Source {
         return it.channel != null && opensDetail(it.channel) ? it.channel : null;
     }
 
-    /** The title page's own "Customers also watched"-style rows (Prime Video's), gathered into one grid. */
+    /**
+     * The title page's own "Customers also watched"-style rows (Prime Video's), widened with the same rows of two
+     * of those titles (rotating each visit, fetched in parallel), so the page reaches past the title's own list.
+     * Titles that several pages share rank first.
+     */
     @Override
     public Item.Page similar(Item it) throws IOException {
+        long t0 = android.os.SystemClock.uptimeMillis();
         Item d = detailOf(it);
         if (d == null) throw new IOException("Prime Video has no similar titles for this.");
-        Item.Page page = open(d);
+        List<String> titles = new ArrayList<>();
+        List<Item> own = similarRows(open(d), titles);
+        Similar sim = new Similar(new Similar.Key() {
+            @Override
+            public String of(Item x) {
+                return Similar.titleKey(x.title);
+            }
+        });
+        sim.add(own, 1.0);
+        List<Item> pool = new ArrayList<>();
+        for (Item x : own) if (pool.size() < 10 && opensDetail(x) && !x.id.equals(d.id)) pool.add(x);
+        List<Item> seeds = rotate(pool, Config.i("prime.similar.seeds", 2), prefs.getInt("similar_visit", 0), false);
+        int got = 0;
+        if (!seeds.isEmpty()) {
+            java.util.concurrent.ExecutorService ex = java.util.concurrent.Executors.newFixedThreadPool(seeds.size());
+            try {
+                List<java.util.concurrent.Future<List<Item>>> fs = new ArrayList<>();
+                for (final Item sd : seeds) fs.add(ex.submit(new java.util.concurrent.Callable<List<Item>>() {
+                    @Override
+                    public List<Item> call() throws IOException {
+                        return similarRows(open(sd), null);
+                    }
+                }));
+                long until = t0 + Config.i("prime.similar.waitMs", 4500);
+                for (java.util.concurrent.Future<List<Item>> f : fs) {
+                    try {
+                        sim.add(f.get(Math.max(1, until - android.os.SystemClock.uptimeMillis()),
+                                java.util.concurrent.TimeUnit.MILLISECONDS), 0.6);
+                        got++;
+                    } catch (Exception e) {
+                        Log.w(TAG, "more like: a second page failed: " + e);
+                    }
+                }
+            } finally {
+                ex.shutdownNow();
+            }
+        }
+        List<Item> found = new ArrayList<>();
+        for (Similar.Group g : sim.ranked()) found.add(g.items.get(0));
+        Log.i(TAG, "more like " + d.id + ": " + own.size() + " own (rows " + titles + "), " + got + "/" + seeds.size()
+                + " second pages -> " + found.size() + " in " + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
+        return similarPage(it, found);
+    }
+
+    /** A title page's similar rows (by their labels), in page order; {@code titles} collects every row's title. */
+    private static List<Item> similarRows(Item.Page page, List<String> titles) {
         String[] labels = Config.list("prime.similar.labels", "customers also watched", "more like this",
                 "you might also like", "related", "similar");
         List<Item> found = new ArrayList<>();
-        List<String> titles = new ArrayList<>();
         for (Item.Shelf s : page.shelves) {
-            titles.add(s.title);
+            if (titles != null) titles.add(s.title);
             String t = s.title.toLowerCase(java.util.Locale.ROOT);
             for (String l : labels) {
                 if (!t.contains(l)) continue;
@@ -916,8 +967,7 @@ final class PrimeSource extends Source {
                 break;
             }
         }
-        Log.i(TAG, "more like " + d.id + ": " + found.size() + " (rows " + titles + ")");
-        return similarPage(it, found, name());
+        return found;
     }
 
     /** Prime Video has no channels or creators; an episode's show page is the closest. Movies and stations have none. */
@@ -1080,26 +1130,30 @@ final class PrimeSource extends Source {
         return true;
     }
 
-    private static volatile boolean recoveryTried;
+    private static final SessionRecovery recovery = new SessionRecovery();
 
     /**
-     * A code approved under 0.1.6's failed exchange left the account's amazon.com cookies in the web cookie store;
-     * adopt them once instead of asking for a new code.
+     * A code approved under an older build's failed exchange left the account's amazon.com cookies in the web
+     * cookie store; adopt them once, with one retry if that attempt fails, instead of asking for a new code.
      */
     private void recoverSession() {
-        if (recoveryTried || signedIn() || prefs.getString("refresh", "").isEmpty()) return;
-        recoveryTried = true;
+        if (!recovery.allow() || signedIn() || prefs.getString("refresh", "").isEmpty()) return;
         try {
             String raw = android.webkit.CookieManager.getInstance().getCookie("https://www.amazon.com/");
-            if (raw == null || !raw.contains("at-main=")) return;
+            if (raw == null || !raw.contains("at-main=")) {
+                recovery.nothingToDo();
+                return;
+            }
             Map<String, String> jar = new java.util.LinkedHashMap<>();
             for (String part : raw.split(";\\s*")) {
                 int eq = part.indexOf('=');
                 if (eq > 0) jar.put(part.substring(0, eq).trim(), part.substring(eq + 1).trim());
             }
             boolean ok = adoptSession(jar);
+            recovery.result(ok);
             android.util.Log.i("CTV.Prime", "stored sign-in recovered: " + ok);
         } catch (Exception e) {
+            recovery.result(false);
             android.util.Log.w("CTV.Prime", "stored sign-in not recovered: " + e.getClass().getSimpleName());
         }
     }
@@ -1451,7 +1505,7 @@ final class PrimeSource extends Source {
         // a clean slate: session, device token and a new device serial for the next code; web cookies are cleared
         // by the caller (Accounts / ServiceActivity)
         prefs.edit().remove("cookies").remove("signed_in").remove("account").remove("refresh").remove("serial").apply();
-        recoveryTried = true; // never re-adopt cookies after an explicit sign-out
+        recovery.nothingToDo(); // never re-adopt cookies after an explicit sign-out
         forgetProfile();
     }
 }

@@ -56,6 +56,8 @@ public final class DescriptorTest {
         check(top.contains("alice") && top.contains("american mcgee"), "strongest terms: " + d.summary(6));
         check(!d.terms.containsKey("source") && !d.terms.containsKey("code") && !d.terms.containsKey("source code"), "owner name dropped");
         check(!d.terms.containsKey("twitter"), "socials dropped");
+        check(d.matchText("The making of American McGee's Alice") > d.matchText("Wine snobs are the worst"),
+                "a matching title fits better");
         List<String> q = d.queries(2, null);
         check(!q.isEmpty() && q.get(0).equals("American McGee's Alice"), "first search is the linked game: " + q);
         check(q.size() == 2 && !q.get(1).equalsIgnoreCase(q.get(0)), "second search differs: " + q);

@@ -40,6 +40,9 @@ final class YouTubeSource extends Source {
     private static volatile String[] HIDE_LABELS;
     private static final Set<String> NONE = new HashSet<>();
     private static final String SHORTS = "shorts";
+    /** Related-column answers for this process, so one visit does not fetch the same video twice or reshuffle. */
+    private final java.util.LinkedHashMap<String, WebRelated> relatedCache = new java.util.LinkedHashMap<String, WebRelated>();
+    private long relatedCacheAt;
 
     static {
         Config.onChange(new Runnable() {
@@ -328,59 +331,128 @@ final class YouTubeSource extends Source {
     }
 
     /**
-     * Home was the same rows every visit: signed out, YouTube's home is only a sign-in box, so the topic shelves
-     * were stitched in a fixed order; signed in, it is one browse and playback in the embed player never tells
-     * YouTube what was watched, so its recommended shelf stays put. Videos already shown move to the back (and a
-     * shelf that was entirely shown rotates), a couple of rows that were already seen load their next page, and a
-     * search limited to this month's uploads adds newer videos from smaller channels.
+     * YouTube's own Home is the backbone. Playback in the app does not move YouTube's recommendations, so a shelf
+     * whose front was already shown loads its next page and those tiles move behind ones not yet shown. Recent
+     * watches add one short row, capped so one watch cannot fill the screen.
      */
     private Item.Page refreshHome(Item.Page p) {
         if (p == null || p.isEmpty()) return p;
         long t0 = android.os.SystemClock.uptimeMillis();
         int visit = prefs.getInt("home_visit", 0);
-        Set<String> seen = new HashSet<>(readSeen());
-        int continued = deepen(p, seen, t0);
-        int demoted = 0;
-        for (Item.Shelf s : p.shelves) demoted += Fresh.demote(s.items, seen, visit);
-        List<Item> personal = personalSeeds();
-        List<Item> seeds = Fresh.pickSeeds(personal, pageVideos(p, seen), visit, Config.i("youtube.home.seeds", 2));
-        int added = 0;
-        try {
-            added = discoverInto(p, seeds, personal.isEmpty(), seen);
-        } catch (IOException e) {
-            Log.w(TAG, "home fresh: " + e.getMessage());
+        Seen history = seen();
+        Set<String> watchedIds = new HashSet<>();
+        int watched = 0;
+        for (Item.Shelf s : p.shelves) for (Item it : s.items) {
+            if (videoId(it) && history.wasWatched("v:" + it.id) && watchedIds.add(it.id)) watched++;
         }
-        rememberSeen(p, visit);
-        Log.i(TAG, "home fresh: visit " + visit + ", continued " + continued + ", demoted " + demoted
+        Map<String, Integer> counts = loadCounts();
+        int continued = deepen(p, counts, watchedIds, t0);
+        Set<String> blocked = shownIds();
+        blocked.addAll(watchedIds);
+        List<Item> personal = personalSeeds();
+        List<Item> seeds = Fresh.pickSeeds(personal, pageVideos(p, blocked), visit, Config.i("youtube.home.seeds", 3));
+        int added = 0;
+        List<Item> extra = new ArrayList<>();
+        try {
+            added = discoverInto(p, seeds, personal.isEmpty(), visit, extra);
+        } catch (IOException e) {
+            Log.w(TAG, "home discover: failed " + e.getClass().getSimpleName());
+        }
+        List<List<Item>> yt = new ArrayList<>();
+        for (Item.Shelf s : p.shelves) if (!s.mixed) yt.add(s.items);
+        int window = Config.i("youtube.home.seenFront", 6);
+        int demoted = HomeFeed.refill(yt, extra, counts, watchedIds, window);
+        boolean[] keepShort = new boolean[yt.size()];
+        int yi = 0;
+        for (Item.Shelf s : p.shelves) {
+            if (s.mixed) continue;
+            if (yi < keepShort.length) keepShort[yi] = s.more != null;
+            yi++;
+        }
+        List<HomeFeed.Topic> topics = HomeFeed.vary(yt, counts, watchedIds, keepShort, window);
+        if (!topics.isEmpty()) {
+            int lead = -1;
+            for (int i = 0; i < p.shelves.size(); i++) {
+                if (!p.shelves.get(i).mixed) {
+                    lead = i;
+                    break;
+                }
+            }
+            int at = lead + 1;
+            while (at < p.shelves.size() && p.shelves.get(at).mixed) at++;
+            for (HomeFeed.Topic t : topics) {
+                p.shelves.add(at, new Item.Shelf(t.title, t.items));
+                if (p.grid >= at) p.grid++;
+                at++;
+            }
+        }
+        dropEmpty(p);
+        logSticky(HomeFeed.guard(renderedRows(p), counts, watchedIds, window));
+        rememberFront(p, counts);
+        logFront(p, counts, visit);
+        if (p.more != null && !p.more.startsWith("home\n")) p.more = "home\n" + p.more;
+        prefs.edit().putInt("home_visit", visit + 1).apply();
+        Log.i(TAG, "home fresh: visit " + visit + ", continued " + continued + ", demoted " + demoted + " (" + watched + " watched)"
                 + ", seeds " + seeds.size() + (personal.isEmpty() ? " from the page" : " from watched")
                 + ", new " + added + " in " + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
         return p;
     }
 
-    /** The next page of a shelf whose front was already shown, so the following visit is not those same tiles. */
-    private int deepen(Item.Page p, Set<String> seen, long t0) {
-        int n = 0, max = Config.i("youtube.home.continuations", 2);
-        long until = t0 + Config.i("youtube.home.continuationMs", 2000);
-        for (Item.Shelf s : new ArrayList<>(p.shelves)) {
-            if (n >= max || android.os.SystemClock.uptimeMillis() > until) break;
-            if (s.more == null || s.items.size() < 4) continue;
-            int front = Math.min(8, s.items.size()), known = 0;
-            for (int i = 0; i < front; i++) if (seen.contains(s.items.get(i).id)) known++;
-            if (known * 2 < front) continue;
-            try {
-                Item.Shelf more = moreRow(s.more);
-                if (more == null || more.items.isEmpty()) continue;
-                Set<String> ids = new HashSet<>();
-                for (Item it : s.items) ids.add(it.id);
-                int before = s.items.size();
-                for (Item it : more.items) if (ids.add(it.id)) s.items.add(it);
-                if (more.more != null) s.more = more.more;
-                if (s.items.size() > before) n++;
-            } catch (IOException e) {
-                Log.w(TAG, "home fresh: a continuation failed");
-            }
+    /**
+     * The next page of every shelf that cannot fill its on-screen front with videos not yet shown. Later shelves
+     * are included, and the fetches run together so one slow row does not block the rest.
+     */
+    private int deepen(Item.Page p, final Map<String, Integer> counts, final Set<String> watched, long t0) {
+        int window = Config.i("youtube.home.seenFront", 6);
+        int max = Config.i("youtube.home.continuations", 12);
+        long until = t0 + Config.i("youtube.home.continuationMs", 5000);
+        final List<Item.Shelf> due = new ArrayList<>();
+        for (Item.Shelf s : p.shelves) {
+            if (due.size() >= max) break;
+            if (s.more == null || s.mixed) continue;
+            if (!HomeFeed.needsPage(s.items, counts, watched, window)) continue;
+            due.add(s);
         }
-        return n;
+        if (due.isEmpty()) return 0;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(Math.min(4, due.size()));
+        try {
+            List<java.util.concurrent.Future<Item.Shelf>> jobs = new ArrayList<>();
+            for (final Item.Shelf s : due) {
+                final String token = s.more;
+                jobs.add(pool.submit(new java.util.concurrent.Callable<Item.Shelf>() {
+                    @Override
+                    public Item.Shelf call() throws IOException {
+                        return moreRow(token);
+                    }
+                }));
+            }
+            int n = 0;
+            for (int i = 0; i < jobs.size(); i++) {
+                java.util.concurrent.Future<Item.Shelf> job = jobs.get(i);
+                try {
+                    Item.Shelf more;
+                    // A slow row must not throw away a later row that already finished.
+                    if (job.isDone()) more = job.get();
+                    else if (android.os.SystemClock.uptimeMillis() >= until) {
+                        job.cancel(true);
+                        continue;
+                    } else more = await(job, until);
+                    if (more == null || more.items.isEmpty()) continue;
+                    Item.Shelf s = due.get(i);
+                    Set<String> ids = new HashSet<>();
+                    for (Item it : s.items) ids.add(it.id);
+                    int before = s.items.size();
+                    for (Item it : more.items) if (ids.add(it.id)) s.items.add(it);
+                    if (more.more != null) s.more = more.more;
+                    if (s.items.size() > before) n++;
+                } catch (Exception e) {
+                    Log.w(TAG, "home fresh: a continuation failed");
+                }
+            }
+            return n;
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     /** Videos on the page that can seed a search: ones not shown yet first, one per channel. */
@@ -408,21 +480,26 @@ final class YouTubeSource extends Source {
     }
 
     /**
-     * One row of newer videos (and, when there are a few, their channels), from a this-month search for each seed.
-     * Seeds are recent watches when there are any, otherwise videos already on the home. Returns how many videos
-     * were added.
+     * One short row of videos people who watched the seeds watch next, placed after YouTube's first shelf.
+     * At most two videos come from any one watch. Seeds are recent watches when there are any, otherwise videos
+     * already on the home. A second hop runs when the time budget allows. Returns how many videos were added.
      */
-    private int discoverInto(Item.Page p, final List<Item> seeds, boolean fromPage, Set<String> seen) throws IOException {
+    private int discoverInto(Item.Page p, final List<Item> seeds, boolean fromPage, final int visit, final List<Item> extra) throws IOException {
         if (seeds.isEmpty()) return 0;
         final long until = android.os.SystemClock.uptimeMillis() + Config.i("youtube.home.freshMs", 2800);
-        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(Math.max(1, seeds.size()));
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(Math.max(2, seeds.size()));
         try {
             List<java.util.concurrent.Future<Found>> jobs = new ArrayList<>();
             for (final Item seed : seeds) {
                 jobs.add(pool.submit(new java.util.concurrent.Callable<Found>() {
                     @Override
                     public Found call() throws IOException {
-                        return findFresh(seed);
+                        try {
+                            return findFresh(seed);
+                        } catch (RuntimeException e) {
+                            Log.w(TAG, "home fresh: " + e.getClass().getSimpleName());
+                            return new Found();
+                        }
                     }
                 }));
             }
@@ -432,142 +509,278 @@ final class YouTubeSource extends Source {
                     Found one = await(f, until);
                     if (one != null && !one.items.isEmpty()) found.add(one);
                 } catch (IOException e) {
-                    Log.w(TAG, "home fresh: a search failed");
+                    Log.w(TAG, "home fresh: a co-watch failed");
                 }
             }
-            if (found.isEmpty()) return 0;
-            Set<String> onPage = new HashSet<>();
-            for (Item.Shelf s : p.shelves) for (Item it : s.items) onPage.add(it.id);
-            for (Item seed : seeds) onPage.add(seed.id);
+            if (found.isEmpty()) {
+                Log.i(TAG, "home discover: visit=" + visit + " seeds=" + seeds.size() + " lists=0 supply=short");
+                return 0;
+            }
+            List<String> seedTitles = new ArrayList<>();
+            for (Item s : seeds) seedTitles.add(s.title);
+            final List<Discover.Interest> subjects = Discover.interests(seedTitles);
+            final Set<String> skip = new HashSet<>(loadList("home_impress"));
+            skip.addAll(loadList("home_expand"));
+            for (Item s : seeds) if (s.id != null) skip.add(s.id);
+            int hopCount = 0;
+            if (android.os.SystemClock.uptimeMillis() + 700 < until && !subjects.isEmpty()) {
+                int budget = Config.i("youtube.home.hop2", 3);
+                int each = Math.max(1, budget / subjects.size());
+                List<Item> hops = new ArrayList<>();
+                final Map<String, String> hopOrigin = new HashMap<>();
+                for (Discover.Interest subject : subjects) {
+                    if (hops.size() >= budget) break;
+                    List<Found> mine = new ArrayList<>();
+                    for (Found f : found) if (f.seed && subject.matches(f.seedTitle)) mine.add(f);
+                    String origin = subject.titles.isEmpty() ? "" : Discover.workKey(subject.titles.get(0));
+                    for (Item h : hopSeeds(mine, evidenceFor(mine, subject), skip, visit, Math.min(each, budget - hops.size()))) {
+                        if (h.id != null && !origin.isEmpty()) hopOrigin.put(h.id, origin);
+                        hops.add(h);
+                    }
+                }
+                List<java.util.concurrent.Future<Found>> hopJobs = new ArrayList<>();
+                saveList("home_expand", Discover.remember(loadList("home_expand"), idsOf(hops), 48));
+                hopCount = hops.size();
+                for (final Item hop : hops) {
+                    final String origin = hopOrigin.containsKey(hop.id) ? hopOrigin.get(hop.id) : "";
+                    hopJobs.add(pool.submit(new java.util.concurrent.Callable<Found>() {
+                        @Override
+                        public Found call() throws IOException {
+                            Found h = findHop(hop);
+                            if (!origin.isEmpty()) h.seedWork = origin;
+                            return h;
+                        }
+                    }));
+                }
+                for (java.util.concurrent.Future<Found> f : hopJobs) {
+                    try {
+                        Found one = await(f, until);
+                        if (one != null && !one.items.isEmpty()) found.add(one);
+                    } catch (IOException e) {
+                        Log.w(TAG, "home fresh: a second co-watch failed");
+                    }
+                }
+            }
+            Set<String> block = new HashSet<>();
+            for (Item.Shelf s : p.shelves) for (Item it : s.items) block.add(it.id);
+            for (Item seed : seeds) block.add(seed.id);
             List<HiddenChannels.Entry> hidden = HiddenChannels.of(app, id());
-            List<List<Item>> cols = new ArrayList<>();
-            for (Found f : found) cols.add(rankFresh(f, onPage, seen, hidden));
-            int max = Config.i("youtube.home.channels", 12);
-            List<Item> lead = new ArrayList<>();
-            Set<String> ids = new HashSet<>(), chans = new HashSet<>();
-            for (int round = 0; lead.size() < max; round++) {
-                boolean any = false;
-                for (List<Item> col : cols) {
-                    if (round >= col.size()) continue;
-                    any = true;
-                    Item x = col.get(round);
-                    String ch = x.channel != null && x.channel.id.startsWith("UC") ? x.channel.id : channelName(x.subtitle);
-                    if (!ids.add(x.id) || (!ch.isEmpty() && !chans.add(ch))) continue;
-                    if (lead.size() < max) lead.add(x);
+            Seen history = seen();
+            Set<String> watchedIds = new HashSet<>();
+            List<Discover.Offer> offers = new ArrayList<>();
+            int listN = 0;
+            for (Found f : found) {
+                String listKey = "l" + (listN++);
+                int pos = 0;
+                for (Item x : f.items) {
+                    if (!videoId(x)) continue;
+                    String[] key = channelKey(x);
+                    if (key != null && HiddenChannels.contains(hidden, id(), key)) continue;
+                    if (history.wasWatched("v:" + x.id)) watchedIds.add(x.id);
+                    Discover.Offer o = new Discover.Offer();
+                    o.item = x;
+                    o.listKey = listKey;
+                    o.seedWork = f.seedWork;
+                    o.position = pos++;
+                    offers.add(o);
                 }
-                if (!any) break;
             }
-            if (lead.isEmpty()) return 0;
-            List<Item> tiles = new ArrayList<>();
-            for (Item x : lead) {
-                if (x.channel == null || !x.channel.id.startsWith("UC") || tiles.size() >= max) continue;
-                String name = x.channel.title.equals("Channel") ? channelName(x.subtitle) : x.channel.title;
-                Item c = new Item(Item.CHANNEL, x.channel.id, name.isEmpty() ? "Channel" : name, "Channel",
-                        x.channel.image, "", "");
-                tiles.add(c);
+            Set<String> shownIds = shownIds();
+            Set<String> shownWorks = new HashSet<>(loadList("home_works"));
+            int perSubject = Config.i("youtube.home.perSubject", 2);
+            int stripMax = Config.i("youtube.home.strip", 6);
+            List<List<Item>> groups = new ArrayList<>();
+            StringBuilder rows = new StringBuilder();
+            for (int s = 0; s < subjects.size(); s++) {
+                Discover.Interest subject = subjects.get(s);
+                long seedSec = subjectSeconds(seeds, subject);
+                Set<String> works = new HashSet<>();
+                for (String t : subject.titles) works.add(Discover.workKey(t));
+                List<Discover.Offer> mineOffers = new ArrayList<>();
+                List<String> mineTitles = new ArrayList<>();
+                for (Discover.Offer o : offers) {
+                    if (o.seedWork == null || !works.contains(o.seedWork)) continue;
+                    mineOffers.add(o);
+                    if (o.item != null && o.item.title != null) mineTitles.add(o.item.title);
+                }
+                List<String> topics = new ArrayList<>();
+                for (Found f : found) if (f.seed && works.contains(f.seedWork)) topics.addAll(f.games);
+                Discover.Subject ev = Discover.evidence(subject.titles, mineTitles, topics);
+                Discover.Result picked = Discover.choose(mineOffers, ev, seedSec, block, shownIds, watchedIds,
+                        shownWorks, Config.i("youtube.home.backfill", 8), 2);
+                rows.append(" row").append(s + 1).append("=").append(picked.kept())
+                        .append(picked.shortSupply ? ":short" : ":ok");
+                if (!picked.videos.isEmpty()) groups.add(picked.videos);
             }
+            List<Item> strip = HomeFeed.strip(groups, shownIds, stripMax, perSubject);
+            if (extra != null) {
+                Set<String> placed = new HashSet<>();
+                for (Item it : strip) if (it.id != null) placed.add(it.id);
+                for (List<Item> group : groups) for (Item it : group) {
+                    if (it != null && it.id != null && placed.add(it.id)) extra.add(it);
+                }
+            }
+            int kept = strip.size();
             int inserted = 0;
-            if (tiles.size() >= 2) {
-                Item.Shelf cs = new Item.Shelf(fromPage ? "Channels to try" : "Channels for you", tiles);
-                cs.mixed = true;
-                p.shelves.add(0, cs);
+            if (!strip.isEmpty()) {
+                List<Item> tiles = channelTiles(strip);
+                if (tiles.size() > 4) tiles = new ArrayList<>(tiles.subList(0, 4));
+                fillAvatars(tiles, strip, until);
+                int at = p.shelves.isEmpty() ? 0 : 1;
+                Item.Shelf vs = new Item.Shelf("New for you", strip);
+                vs.mixed = true;
+                p.shelves.add(at, vs);
                 inserted++;
+                if (tiles.size() >= 2) {
+                    Item.Shelf cs = new Item.Shelf("Channels for you", tiles);
+                    cs.mixed = true;
+                    p.shelves.add(at + 1, cs);
+                    inserted++;
+                }
+                if (p.grid >= at) p.grid += inserted;
+                noteImpressions(strip);
             }
-            Item.Shelf vs = new Item.Shelf(fromPage ? "New channels" : "New for you", lead);
-            vs.mixed = true;
-            p.shelves.add(0, vs);
-            inserted++;
+            Log.i(TAG, "home discover: visit=" + visit + " seeds=" + seeds.size() + " interests=" + subjects.size()
+                    + " lists=" + found.size() + " hop2=" + hopCount + " kept=" + kept + rows
+                    + (fromPage ? " from-page" : " from-watches")
+                    + (kept == 0 ? " supply=short" : ""));
+            if (kept == 0) return 0;
             p.empty = "";
-            if (p.grid >= 0) p.grid += inserted;
-            return lead.size();
+            return kept;
         } finally {
             pool.shutdownNow();
         }
     }
 
-    /** A this-month search for what {@code seed} is about, plus the descriptor that ranks the results. */
+    /** Anonymous co-watch of {@code seed}: the web related column, plus a light descriptor from the seed's title. */
     private Found findFresh(Item seed) throws IOException {
-        Descriptor.Source meta = new Descriptor.Source();
-        meta.title = seed.title == null ? "" : seed.title;
-        if (seed.channel != null) meta.owner = seed.channel.title;
-        try {
-            Descriptor.Source got = webMeta(seed.id);
-            if (!got.title.isEmpty() || !got.keywords.isEmpty() || !got.description.isEmpty()) {
-                if (got.title.isEmpty()) got.title = meta.title;
-                if (got.owner.isEmpty()) got.owner = meta.owner;
-                meta = got;
-            }
-        } catch (IOException e) {
-            Log.w(TAG, "home fresh: no metadata");
-        }
-        Descriptor d = new Descriptor(meta, descriptorWeights());
-        List<String> qs = d.isEmpty() ? new ArrayList<String>() : d.queries(1, null);
-        String q = qs.isEmpty() ? meta.title.trim() : qs.get(0);
-        if (q.length() > 80) q = q.substring(0, 80);
-        if (q.length() < 3) return null;
         Found f = new Found();
-        f.descriptor = d.isEmpty() ? null : d;
-        f.snippets = new HashMap<>();
-        String params = Config.s("youtube.home.freshParams", "EgQIBBAB");
-        f.items = webSearch(q, f.snippets, params);
-        // a narrow phrase sometimes has nothing from this month; the title still names the subject
-        if (f.items.isEmpty() && !q.equalsIgnoreCase(meta.title.trim()) && meta.title.trim().length() >= 3) {
-            String t = meta.title.trim();
-            if (t.length() > 80) t = t.substring(0, 80);
-            f.items = webSearch(t, f.snippets, params);
-        }
+        f.seed = true;
+        f.seedWork = Discover.workKey(seed.title);
+        f.seedTitle = seed.title == null ? "" : seed.title;
+        f.seedSec = Fresh.durationSec(seed.badge);
         f.srcId = seed.channel != null && seed.channel.id.startsWith("UC") ? seed.channel.id : "";
         f.srcName = seed.channel != null && !seed.channel.title.equals("Channel") ? seed.channel.title : channelName(seed.subtitle);
+        Descriptor.Source meta = new Descriptor.Source();
+        meta.title = seed.title == null ? "" : seed.title;
+        meta.owner = f.srcName;
+        Descriptor d = new Descriptor(meta, descriptorWeights());
+        f.descriptor = d.isEmpty() ? null : d;
+        WebRelated rel = relatedCached(seed.id, true);
+        f.items = rel.items;
+        f.games.addAll(rel.games);
         return f;
     }
 
-    /** One seed's results, best match and newest modest channels first. Unseen videos lead; seen ones only fill in. */
-    private List<Item> rankFresh(Found f, Set<String> block, Set<String> seen, List<HiddenChannels.Entry> hidden) {
-        final String srcId = f.srcId, srcName = f.srcName == null ? "" : f.srcName;
-        Similar sim = new Similar(new Similar.Key() {
-            @Override
-            public String of(Item x) {
-                if (!videoId(x) || block.contains(x.id)) return null;
-                if (!srcId.isEmpty() && x.channel != null && srcId.equals(x.channel.id)) return null;
-                String n = x.channel != null && !x.channel.title.equals("Channel") ? x.channel.title : channelName(x.subtitle);
-                if (!srcName.isEmpty() && n.equalsIgnoreCase(srcName)) return null;
-                if (n.isEmpty() || n.matches("(?i).*\\d.*\\b(views?|watching|ago)\\b.*")) return null;
-                String[] key = channelKey(x);
-                if (key != null && HiddenChannels.contains(hidden, id(), key)) return null;
-                return n.toLowerCase(java.util.Locale.ROOT).trim();
-            }
-        });
-        sim.add(f.items, 1);
-        List<Similar.Group> groups = sim.ranked();
-        Fresh.Tune tune = homeTune();
-        if (f.descriptor != null) {
-            groups = sim.ranked(f.descriptor.fit(groups, f.snippets, null, descriptorWeights()),
-                    Config.d("youtube.similar.descriptor.fitWeight", 2), Config.d("youtube.similar.descriptor.miss", 0.6));
-            tune.haveMatch = true;
+    /** A second-hop co-watch. It widens the graph and does not change the seed's length or topic. */
+    private Found findHop(Item video) throws IOException {
+        Found f = new Found();
+        f.seedWork = Discover.workKey(video.title);
+        f.items = relatedCached(video.id, false).items;
+        return f;
+    }
+
+    /**
+     * Later on-subject neighbors, one per channel. {@code visit} slides which of them are expanded, so the next
+     * home opens ask for a different part of the same interest instead of the same first results.
+     * Evidence comes from this subject's own lists and linked games, not from another seed's column.
+     */
+    private static Discover.Subject evidenceFor(List<Found> mine, Discover.Interest subject) {
+        List<String> titles = new ArrayList<>();
+        List<String> topics = new ArrayList<>();
+        for (Found f : mine) {
+            topics.addAll(f.games);
+            for (Item x : f.items) if (x != null && x.title != null) titles.add(x.title);
         }
-        Fresh.tune(groups, null, tune);
-        List<Item> unseen = new ArrayList<>(), rest = new ArrayList<>();
-        for (Similar.Group g : groups) {
-            Item pick = null, fallback = null;
-            for (Item x : g.items) {
-                if (fallback == null) fallback = x;
-                if (!seen.contains(x.id)) {
-                    pick = x;
+        return Discover.evidence(subject.titles, titles, topics);
+    }
+
+    private List<Item> hopSeeds(List<Found> found, Discover.Subject subject, Set<String> skip, int visit, int n) {
+        List<Item> pool = new ArrayList<>();
+        Set<String> chans = new HashSet<>();
+        for (Found f : found) {
+            if (!f.seed) continue;
+            for (Item x : Discover.expandFrom(f.items, subject, skip, visit, 8)) {
+                if (!videoId(x)) continue;
+                String id = x.channel != null && x.channel.id.startsWith("UC") ? x.channel.id : "";
+                String name = x.channel != null && !x.channel.title.equals("Channel") ? x.channel.title : channelName(x.subtitle);
+                if ((!f.srcId.isEmpty() && f.srcId.equals(id)) || (!f.srcName.isEmpty() && name.equalsIgnoreCase(f.srcName))) continue;
+                String key = !id.isEmpty() ? id : name.toLowerCase(java.util.Locale.ROOT).trim();
+                if (key.isEmpty() || !chans.add(key)) continue;
+                pool.add(x);
+            }
+        }
+        return Discover.expandFrom(pool, subject, skip, visit, n);
+    }
+
+    /** Channel tiles in the same order as the videos. A channel is here because one of its videos was worth showing. */
+    private List<Item> channelTiles(List<Item> lead) {
+        List<Item> tiles = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        for (Item x : lead) {
+            if (x.channel == null || !x.channel.id.startsWith("UC") || !ids.add(x.channel.id)) continue;
+            String name = x.channel.title.equals("Channel") ? channelName(x.subtitle) : x.channel.title;
+            tiles.add(new Item(Item.CHANNEL, x.channel.id, name.isEmpty() ? "Channel" : name, "Channel", x.channel.image, "", ""));
+        }
+        int max = Config.i("youtube.home.channels", 12);
+        return tiles.size() > max ? new ArrayList<>(tiles.subList(0, max)) : tiles;
+    }
+
+    /** Fills a missing channel picture from the owner of one of its videos, while the home budget remains. */
+    private void fillAvatars(List<Item> tiles, List<Item> lead, long until) {
+        int looks = 0;
+        for (int i = 0; i < tiles.size(); i++) {
+            Item tile = tiles.get(i);
+            if (tile.image != null && !tile.image.isEmpty()) continue;
+            if (looks >= 4 || android.os.SystemClock.uptimeMillis() + 250 >= until) break;
+            String vid = "";
+            for (Item x : lead) {
+                if (x.channel != null && tile.id.equals(x.channel.id) && videoId(x)) {
+                    vid = x.id;
                     break;
                 }
             }
-            if (pick != null) unseen.add(pick);
-            else if (fallback != null) rest.add(fallback);
+            if (vid.isEmpty()) continue;
+            looks++;
+            try {
+                WebRelated o = webOwner(vid);
+                if (tile.id.equals(o.ownerId) && !o.ownerAvatar.isEmpty())
+                    tiles.set(i, new Item(tile.kind, tile.id, tile.title, tile.subtitle, o.ownerAvatar, tile.badge, tile.extra));
+            } catch (IOException e) {
+                Log.w(TAG, "home discover: a channel picture failed");
+            }
         }
-        if (unseen.size() >= 4) return unseen;
-        unseen.addAll(rest);
-        return unseen;
+    }
+
+    /** Typical length of the seeds in this subject, or -1 when none of them say. */
+    private static long subjectSeconds(List<Item> seeds, Discover.Interest subject) {
+        List<Long> durs = new ArrayList<>();
+        for (Item s : seeds) {
+            if (!subject.matches(s.title)) continue;
+            long d = Fresh.durationSec(s.badge);
+            if (d > 0) durs.add(d);
+        }
+        if (durs.isEmpty()) return -1;
+        java.util.Collections.sort(durs);
+        return durs.get(durs.size() / 2);
+    }
+
+    /** A shelf name taken from the seed title, short enough for a TV row. */
+    private static String shortTitle(String title) {
+        String t = title == null ? "" : title.trim();
+        if (t.length() > 40) t = t.substring(0, 40).trim();
+        return t.isEmpty() ? "this" : t;
     }
 
     private static final class Found {
+        boolean seed;
+        long seedSec = -1;
+        String seedWork = "";
+        String seedTitle = "";
         Descriptor descriptor;
+        /** Linked games from the seed's description cards. Not the soundtrack. */
+        final List<String> games = new ArrayList<>();
         List<Item> items = new ArrayList<>();
-        Map<String, String> snippets = new HashMap<>();
         String srcId = "", srcName = "";
     }
 
@@ -594,16 +807,17 @@ final class YouTubeSource extends Source {
         t.minMatch = Config.d("youtube.similar.freshMinMatch", t.minMatch);
         t.recentDays = Config.d("youtube.similar.recentDays", t.recentDays);
         t.monthDays = Config.d("youtube.similar.monthDays", t.monthDays);
-        t.modestViews = Config.i("youtube.similar.modestViews", (int) t.modestViews);
-        t.midViews = Config.i("youtube.similar.midViews", (int) t.midViews);
-        t.megaViews = Config.i("youtube.similar.megaViews", (int) t.megaViews);
+        t.spamViews = Config.i("youtube.similar.spamViews", (int) t.spamViews);
+        t.tractionViews = Config.i("youtube.similar.tractionViews", (int) t.tractionViews);
+        t.velocityPerDay = Config.d("youtube.similar.velocityPerDay", t.velocityPerDay);
         return t;
     }
 
-    private List<String> readSeen() {
+    /** Ids or work keys saved on this device. A damaged list starts over. No titles are stored. */
+    private List<String> loadList(String key) {
         List<String> out = new ArrayList<>();
         try {
-            JSONArray a = new JSONArray(prefs.getString("home_seen", "[]"));
+            JSONArray a = new JSONArray(prefs.getString(key, "[]"));
             for (int i = 0; i < a.length(); i++) {
                 String id = a.optString(i, "");
                 if (!id.isEmpty()) out.add(id);
@@ -614,24 +828,103 @@ final class YouTubeSource extends Source {
         return out;
     }
 
-    /** The ids now at the front of Home count as shown, so the next visit leads with different ones. */
-    private void rememberSeen(Item.Page p, int visit) {
-        List<String> ids = readSeen();
-        Set<String> have = new HashSet<>(ids);
-        int shelves = 0;
-        for (Item.Shelf s : p.shelves) {
-            if (shelves++ >= 6) break;
-            int n = 0;
-            for (Item it : s.items) {
-                if (n++ >= 8) break;
-                if (videoId(it) && have.add(it.id)) ids.add(it.id);
-            }
-        }
-        int max = Config.i("youtube.home.seen", 240);
-        if (ids.size() > max) ids = new ArrayList<>(ids.subList(ids.size() - max, ids.size()));
+    private void saveList(String key, List<String> ids) {
         JSONArray a = new JSONArray();
         for (String id : ids) a.put(id);
-        prefs.edit().putString("home_seen", a.toString()).putInt("home_visit", visit + 1).apply();
+        prefs.edit().putString(key, a.toString()).apply();
+    }
+
+    private static List<String> idsOf(List<Item> items) {
+        List<String> out = new ArrayList<>();
+        for (Item it : items) if (it != null && it.id != null && !it.id.isEmpty()) out.add(it.id);
+        return out;
+    }
+
+    /** Ids already placed on Home. Older lists count as one showing. */
+    private Set<String> shownIds() {
+        Set<String> out = new HashSet<>();
+        for (Map.Entry<String, Integer> e : loadCounts().entrySet()) {
+            if (e.getValue() != null && e.getValue() > 0) out.add(e.getKey());
+        }
+        return out;
+    }
+
+    /** How many times each video has sat on a visible front. Survives a restart. */
+    private Map<String, Integer> loadCounts() {
+        Map<String, Integer> out = new java.util.LinkedHashMap<>();
+        try {
+            JSONObject o = new JSONObject(prefs.getString("home_counts", "{}"));
+            java.util.Iterator<String> keys = o.keys();
+            while (keys.hasNext()) {
+                String id = keys.next();
+                int n = o.optInt(id, 0);
+                if (!id.isEmpty() && n > 0) out.put(id, n);
+            }
+        } catch (JSONException ignored) {
+            // a damaged map starts over; the older lists below still count once
+        }
+        for (String id : loadList("home_impress")) if (!out.containsKey(id)) out.put(id, 1);
+        for (String id : loadList("home_shown")) if (!out.containsKey(id)) out.put(id, 1);
+        return out;
+    }
+
+    private void saveCounts(Map<String, Integer> counts) {
+        HomeFeed.trim(counts, Config.i("youtube.home.shownCap", 2000));
+        JSONObject o = new JSONObject();
+        try {
+            for (Map.Entry<String, Integer> e : counts.entrySet()) o.put(e.getKey(), e.getValue());
+        } catch (JSONException ignored) {
+            return;
+        }
+        prefs.edit().putString("home_counts", o.toString()).apply();
+    }
+
+    /**
+     * One line for the next on-device check: each on-screen video as shelf, kind, position, id, and how many
+     * times it has already been on a front. No titles.
+     */
+    private void logFront(Item.Page p, Map<String, Integer> counts, int visit) {
+        int window = Config.i("youtube.home.seenFront", 6);
+        List<String> kinds = new ArrayList<>();
+        List<List<Item>> shelves = new ArrayList<>();
+        for (Item.Shelf s : p.shelves) {
+            kinds.add(s.mixed ? "strip" : "yt");
+            shelves.add(s.items);
+        }
+        for (String line : HomeFeed.frontLog(visit, kinds, shelves, counts, window)) Log.i(TAG, line);
+    }
+
+    /** The on-screen front of every shelf, YouTube's and the short related row. */
+    private void rememberFront(Item.Page p, Map<String, Integer> counts) {
+        int window = Config.i("youtube.home.seenFront", 6);
+        List<String> ids = new ArrayList<>();
+        for (Item.Shelf s : p.shelves) ids.addAll(HomeFeed.frontIds(s.items, window));
+        HomeFeed.note(counts, ids);
+        saveCounts(counts);
+    }
+
+    /**
+     * Videos placed where the viewer can see them. The related strip also remembers the title, so another upload of
+     * the same title does not refill that short row. YouTube's own shelves are remembered by id.
+     */
+    private void noteImpressions(List<Item> lead) {
+        List<String> ids = new ArrayList<>();
+        List<String> works = new ArrayList<>();
+        for (Item x : lead) {
+            if (!videoId(x)) continue;
+            ids.add(x.id);
+            String w = Discover.workKey(x.title);
+            if (!w.isEmpty()) works.add(w);
+        }
+        noteShown(ids, true);
+        int cap = Config.i("youtube.home.shownCap", 400);
+        saveList("home_works", Discover.remember(loadList("home_works"), works, cap));
+    }
+
+    private void noteShown(List<String> ids, boolean strip) {
+        int cap = Config.i("youtube.home.shownCap", 400);
+        saveList("home_shown", Discover.remember(loadList("home_shown"), ids, cap));
+        if (strip) saveList("home_impress", Discover.remember(loadList("home_impress"), ids, cap));
     }
 
     /** Watches in ClearTV (including ones finished, which leave Continue watching), then the account's history. */
@@ -657,7 +950,8 @@ final class YouTubeSource extends Source {
             for (int i = 0; i < a.length(); i++) {
                 JSONObject o = a.optJSONObject(i);
                 if (o == null) continue;
-                Item it = new Item(Item.VIDEO, o.optString("i"), o.optString("t"), o.optString("s"), o.optString("img"), "", "");
+                Item it = new Item(Item.VIDEO, o.optString("i"), o.optString("t"), o.optString("s"), o.optString("img"),
+                        o.optString("b"), "");
                 if (!o.optString("c").isEmpty()) {
                     it.channel = new Item(Item.CHANNEL, o.optString("c"), o.optString("cn", "Channel"), "Channel",
                             o.optString("ci"), "", "");
@@ -671,12 +965,14 @@ final class YouTubeSource extends Source {
     }
 
     private void rememberWatch(Item it) {
+        if (Library.blankTitle(it)) return;
         try {
             JSONArray a = new JSONArray(prefs.getString("recent", "[]"));
             JSONObject first = a.optJSONObject(0);
             if (first != null && it.id.equals(first.optString("i"))) return;
             JSONArray next = new JSONArray();
             next.put(new JSONObject().put("i", it.id).put("t", it.title).put("s", it.subtitle).put("img", it.image)
+                    .put("b", it.badge == null ? "" : it.badge)
                     .put("c", it.channel != null && it.channel.id.startsWith("UC") ? it.channel.id : "")
                     .put("cn", it.channel != null ? it.channel.title : "")
                     .put("ci", it.channel != null ? it.channel.image : ""));
@@ -691,41 +987,46 @@ final class YouTubeSource extends Source {
         }
     }
 
-    /** Channel keys that led the last More like this for this video (so the next one leads with others). */
-    private Set<String> readLeads(String videoId) {
+    /** A video's channel as a key (its lower-case name), or null when the tile names none. */
+    static String channelKeyOf(Item x) {
+        String n = x.channel != null && !x.channel.title.equals("Channel") ? x.channel.title : channelName(x.subtitle);
+        if (n.isEmpty() || n.matches("(?i).*\\d.*\\b(views?|watching|ago)\\b.*")) return null;
+        return n.toLowerCase(java.util.Locale.ROOT).trim();
+    }
+
+    /** Seen-history keys of a watch: the video only. A channel key is for rows that were shown, never a watch. */
+    @Override
+    protected String[] seenKeys(Item it) {
+        if (it == null || it.id == null || it.id.isEmpty()) return new String[0];
+        return new String[]{"v:" + it.id};
+    }
+
+    /** The channels the account follows (lower-case names), as last read from Subscriptions. */
+    private Set<String> subscribedKeys() {
         Set<String> out = new HashSet<>();
-        try {
-            JSONArray a = new JSONArray(prefs.getString("ml", "[]"));
-            for (int i = 0; i < a.length(); i++) {
-                JSONObject o = a.optJSONObject(i);
-                if (o == null || !videoId.equals(o.optString("i"))) continue;
-                JSONArray ks = o.optJSONArray("k");
-                if (ks == null) continue;
-                for (int j = 0; j < ks.length(); j++) out.add(ks.optString(j));
-            }
-        } catch (JSONException ignored) {
-            // no previous leads
-        }
+        if (!signedIn()) return out;
+        for (String k : prefs.getString("subs_keys", "").split("\n")) if (!k.isEmpty()) out.add(k);
         return out;
     }
 
-    private void saveLeads(String videoId, List<String> keys) {
-        if (videoId == null || keys == null || keys.isEmpty()) return;
-        try {
-            JSONArray a = new JSONArray(prefs.getString("ml", "[]"));
-            JSONArray ks = new JSONArray();
-            for (int i = 0; i < keys.size() && i < 8; i++) ks.put(keys.get(i));
-            JSONArray next = new JSONArray();
-            next.put(new JSONObject().put("i", videoId).put("k", ks));
-            for (int i = 0; i < a.length() && next.length() < 40; i++) {
-                JSONObject o = a.optJSONObject(i);
-                if (o == null || videoId.equals(o.optString("i"))) continue;
-                next.put(o);
-            }
-            prefs.edit().putString("ml", next.toString()).apply();
-        } catch (JSONException e) {
-            Log.w(TAG, "more like leads: " + e.getMessage());
+    /** Whether the followed channels are worth reading again (signed in, and last read over a day ago). */
+    private boolean staleSubs() {
+        return signedIn() && System.currentTimeMillis() - prefs.getLong("subs_at", 0)
+                > Config.i("youtube.subsRefreshHours", 24) * 3600_000L;
+    }
+
+    /** Keeps the channels on a Subscriptions page; returns how many. An empty page keeps the old list. */
+    private int rememberSubs(Item.Page p) {
+        Set<String> keys = new java.util.LinkedHashSet<>();
+        for (Item.Shelf s : p.shelves) for (Item x : s.items) {
+            String k = x.kind == Item.CHANNEL ? x.title.toLowerCase(java.util.Locale.ROOT).trim() : channelKeyOf(x);
+            if (k != null && !k.isEmpty() && keys.size() < 500) keys.add(k);
         }
+        if (keys.isEmpty()) return 0;
+        StringBuilder b = new StringBuilder();
+        for (String k : keys) b.append(k).append('\n');
+        prefs.edit().putString("subs_keys", b.toString()).putLong("subs_at", System.currentTimeMillis()).apply();
+        return keys.size();
     }
 
     private Item.Page browse(String browseId, String params) throws IOException {
@@ -747,7 +1048,52 @@ final class YouTubeSource extends Source {
     @Override
     public Item.Page more(String token) throws IOException {
         if (token.startsWith(SHORTS + ":")) return shorts(token.substring(SHORTS.length() + 1));
-        return shelves("browse", continuation(token));
+        boolean home = token.startsWith("home\n");
+        if (home) token = token.substring("home\n".length());
+        Item.Page p = shelves("browse", continuation(token));
+        if (home) {
+            // Topic rows and Recently uploaded arrive here, after the first screen. Same rules as that screen,
+            // including the next page of a row that is already repeats, before a short row is dropped.
+            long t0 = android.os.SystemClock.uptimeMillis();
+            Map<String, Integer> counts = loadCounts();
+            Set<String> watched = new HashSet<>();
+            Seen history = seen();
+            for (Item.Shelf s : p.shelves) for (Item it : s.items) {
+                if (videoId(it) && history.wasWatched("v:" + it.id)) watched.add(it.id);
+            }
+            deepen(p, counts, watched, t0);
+            List<List<Item>> yt = new ArrayList<>();
+            for (Item.Shelf s : p.shelves) if (!s.mixed) yt.add(s.items);
+            int window = Config.i("youtube.home.seenFront", 6);
+            HomeFeed.refill(yt, null, counts, watched, window);
+            dropEmpty(p);
+            logSticky(HomeFeed.guard(renderedRows(p), counts, watched, window));
+            rememberFront(p, counts);
+            logFront(p, counts, prefs.getInt("home_visit", 0));
+            if (p.more != null) p.more = "home\n" + p.more;
+        }
+        return p;
+    }
+
+    private static List<List<Item>> renderedRows(Item.Page p) {
+        List<List<Item>> rows = new ArrayList<>();
+        if (p != null) for (Item.Shelf s : p.shelves) if (s != null && !s.mixed) rows.add(s.items);
+        return rows;
+    }
+
+    /** A twice-shown video was sitting in a visible slot while a never-shown one could take it. */
+    private void logSticky(List<HomeFeed.Sticky> hits) {
+        if (hits == null) return;
+        for (HomeFeed.Sticky h : hits)
+            Log.i(TAG, "home sticky: " + h.id + " c" + h.count + " " + h.path);
+    }
+
+    /** A video row that refill emptied. A row of channels or browse tiles is left in place. */
+    private static void dropEmpty(Item.Page p) {
+        for (int i = p.shelves.size() - 1; i >= 0; i--) {
+            Item.Shelf s = p.shelves.get(i);
+            if (!s.mixed && s.items.isEmpty()) p.shelves.remove(i);
+        }
     }
 
     /** The next tiles of a row (YouTube's horizontal list continuation). */
@@ -1000,23 +1346,24 @@ final class YouTubeSource extends Source {
     }
 
     /**
-     * "More like this" that goes looking for new channels. Three kinds of YouTube's own related lists, fetched in
-     * parallel: the TV app's watch-next rows ("next", the account's when signed in), the web watch page's related
-     * column (signed out; it names each video's channel) and, as a second round, the related columns of the first
-     * few videos from other channels. Channels are ranked by how often and how high they turn up across those lists;
-     * the source channel and hidden channels are left out of the new-channel rows. The video's own metadata (tags,
-     * hashtags, linked game or topic, title, description, chapters: see {@link Descriptor}) adds a few searches for
-     * channels those lists miss and ranks every candidate channel by how well its videos match it, so a small channel
-     * on the same topic can beat a big general one. Rows: one video per new channel,
-     * the new channels themselves, a short row from the source channel, then more videos from the new channels.
-     * The first round's rows go to {@code progress} as soon as they are in.
+     * "More like this" in two parts: <b>More like this video</b> (the videos nearest this one, at most two per
+     * channel) and <b>Similar channels</b> (other channels, a row of them and then a few rows of each one's newest
+     * videos). Sources, fetched in parallel: the TV app's watch-next rows ("next", the account's when signed in), the
+     * web watch page's related column, as a second round the related columns of several videos from other channels
+     * (the two closest stay, the rest rotate). A video that shows up on more than one of those lists leads.
+     * Searches are a low-weight fallback and never count as co-watch. The video's own metadata
+     * (see {@link Descriptor}) breaks ties and keeps an off-topic suggestion down.
+     * Each visit rotates which videos are widened and which phrases are searched, and the seen-history pushes down
+     * videos and channels already put in front of the viewer (or watched, or subscribed), so the rows change and
+     * new channels lead. The first rows go to {@code progress} as soon as they are in.
      */
     @Override
     public Item.Page similar(final Item it, Progress progress) throws IOException {
         final long t0 = android.os.SystemClock.uptimeMillis();
+        final int visit = nextVisit("ml_visit");
         java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(
-                Math.max(2, Config.i("youtube.similar.seeds", 4)) + Math.max(0, Config.i("youtube.similar.searches", 2))
-                        + Math.max(0, Config.i("youtube.similar.freshSearches", 1)) + 4);
+                Math.max(2, Config.i("youtube.similar.seeds", 6)) + Math.max(0, Config.i("youtube.similar.searches", 1))
+                        + Math.max(0, Config.i("youtube.similar.freshSearches", 0)) + Math.max(2, Config.i("youtube.similar.channelRows", 5)) + 5);
         try {
             java.util.concurrent.Future<List<Item>> tvF = pool.submit(new java.util.concurrent.Callable<List<Item>>() {
                 @Override
@@ -1040,7 +1387,7 @@ final class YouTubeSource extends Source {
             java.util.concurrent.Future<WebRelated> webF = pool.submit(new java.util.concurrent.Callable<WebRelated>() {
                 @Override
                 public WebRelated call() throws IOException {
-                    return webRelated(it.id, false, true);
+                    return relatedCached(it.id, true);
                 }
             });
             // the video's own metadata for the descriptor (the web player answer, ~10 KB, without streams)
@@ -1050,6 +1397,13 @@ final class YouTubeSource extends Source {
                     return webMeta(it.id);
                 }
             });
+            // the channels the account follows, read again at most once a day (they are pushed down, not hidden)
+            java.util.concurrent.Future<Integer> subsF = staleSubs() ? pool.submit(new java.util.concurrent.Callable<Integer>() {
+                @Override
+                public Integer call() throws IOException {
+                    return rememberSubs(browse("FEsubscriptions", null));
+                }
+            }) : null;
             long wait = Config.i("youtube.similar.firstMs", 8000);
             IOException err = null;
             List<Item> tv = null;
@@ -1072,9 +1426,9 @@ final class YouTubeSource extends Source {
             if (srcId.isEmpty() && it.channel != null && it.channel.id.startsWith("UC")) srcId = it.channel.id;
             if (srcName.isEmpty() && it.channel != null && !it.channel.title.equals("Channel")) srcName = it.channel.title;
             if (srcName.isEmpty()) srcName = channelName(it.subtitle);
-            final Mix mix = new Mix(it, srcId, srcName, HiddenChannels.of(app, id()), readLeads(it.id));
-            if (web != null) mix.add(web.items, 1.0);
-            if (tv != null) mix.add(tv, 1.0);
+            final Mix mix = new Mix(it, srcId, srcName, HiddenChannels.of(app, id()), visit);
+            if (web != null) mix.add(web.items, 1.0, true);
+            if (tv != null) mix.add(tv, 1.0, true);
             // the descriptor: the web player's metadata (usually in long before the lists), the web page's linked
             // games and music; a video without it is ranked by the lists alone
             Descriptor.Source meta = null;
@@ -1093,21 +1447,38 @@ final class YouTubeSource extends Source {
                 }
                 mix.describe(new Descriptor(meta, mix.weights));
             }
-            // second round: the related columns of the best videos from other channels
-            List<String> seeds = mix.seeds(Config.i("youtube.similar.seeds", 4), tv, web == null ? null : web.items);
+            // second round: later on-subject neighbors. The window slides each visit so the same two lists are not
+            // fetched forever. Off-subject neighbors are not expanded, including when only one or none qualify.
+            int nSeeds = Config.i("youtube.similar.seeds", 6);
+            List<Item> seedItems = new ArrayList<>();
+            for (String id : mix.seeds(Math.max(nSeeds, Config.i("youtube.similar.seedPool", 12)), tv,
+                    web == null ? null : web.items)) {
+                Item x = mix.video(id);
+                if (x != null) seedItems.add(x);
+            }
+            List<Item> hopped = Discover.expandFrom(seedItems, mix.evidence(), null, visit, nSeeds);
+            List<String> seeds = new ArrayList<>();
+            for (Item x : hopped) seeds.add(x.id);
+            // A niche video's related column can be two titles. Search the title's own names, and ask for channels
+            // on that name, before giving up. A full column does not take this path.
+            final int similarGoal = 8;
+            // Raw on-topic count can be high while the row would still show two tiles (one channel, capped).
+            final boolean thin = mix.showable(Config.i("youtube.similar.videosPerChannel", 2)) < similarGoal;
+            final List<String> titleQs = thin ? Discover.titleQueries(it.title, 2) : new ArrayList<String>();
             List<java.util.concurrent.Future<WebRelated>> hops = new ArrayList<>();
             for (final String v : seeds) hops.add(pool.submit(new java.util.concurrent.Callable<WebRelated>() {
                 @Override
                 public WebRelated call() throws IOException {
-                    return webRelated(v);
+                    return relatedCached(v, false);
                 }
             }));
-            // searches from the descriptor's strongest phrases, for channels the related lists miss.
-            // The same phrases are also searched with YouTube's "This month" filter: that list is recent small
-            // channels, which a relevance search barely returns.
-            final int nSearch = Config.i("youtube.similar.searches", 2);
-            final int nFresh = Config.i("youtube.similar.freshSearches", 1);
-            final List<String> queries = mix.queries(Math.max(nSearch, 1));
+            // searches are a fallback for a channel the co-watch missed. They do not count as related. A channel
+            // search runs only when the descriptor has several specific terms, and its weight stays small.
+            final int nSearch = Config.i("youtube.similar.searches", 1);
+            final int nFresh = Config.i("youtube.similar.freshSearches", 0);
+            List<String> phrases = mix.queries(Math.max(nSearch, 1) + Config.i("youtube.similar.extraPhrases", 3));
+            final List<String> queries = rotate(phrases, Math.max(nSearch, 1), visit, true);
+            final List<String> freshQueries = rotate(phrases, Math.max(nFresh, 1), visit + 1, false);
             final String freshParams = Config.s("youtube.similar.freshParams", "EgQIBBAB");
             final double freshW = Config.i("youtube.similar.freshWeight", 50) / 100.0;
             List<java.util.concurrent.Future<List<Item>>> finds = new ArrayList<>();
@@ -1121,8 +1492,8 @@ final class YouTubeSource extends Source {
                 }));
             }
             List<java.util.concurrent.Future<List<Item>>> freshFinds = new ArrayList<>();
-            for (int i = 0; i < queries.size() && i < nFresh; i++) {
-                final String q = queries.get(i);
+            for (int i = 0; i < freshQueries.size() && i < nFresh; i++) {
+                final String q = freshQueries.get(i);
                 freshFinds.add(pool.submit(new java.util.concurrent.Callable<List<Item>>() {
                     @Override
                     public List<Item> call() throws IOException {
@@ -1130,28 +1501,49 @@ final class YouTubeSource extends Source {
                     }
                 }));
             }
-            // the first rows, while the second round loads (the page also lists the channels that need a picture)
-            if (progress != null) progress.partial(mix.page(false));
-            long tFirst = android.os.SystemClock.uptimeMillis() - t0;
-            // channel tiles whose channel came without a picture (a TV tile names only the channel): the owner's
-            // avatar from the start of that video's web watch data, read only up to the owner
-            List<java.util.concurrent.Future<WebRelated>> looks = new ArrayList<>();
-            int maxLooks = Config.i("youtube.similar.avatarLookups", 20);
-            for (final String v : mix.needAvatar.values()) {
-                if (looks.size() >= maxLooks) break;
-                looks.add(pool.submit(new java.util.concurrent.Callable<WebRelated>() {
+            List<java.util.concurrent.Future<List<Item>>> titleFinds = new ArrayList<>();
+            if (thin) for (final String q : titleQs) {
+                titleFinds.add(pool.submit(new java.util.concurrent.Callable<List<Item>>() {
                     @Override
-                    public WebRelated call() throws IOException {
-                        return webOwner(v);
+                    public List<Item> call() throws IOException {
+                        return webSearch(q, mix.snippets, null);
                     }
                 }));
             }
+            // A thin column also searches channels on the title's strongest name. A full column does not.
+            java.util.concurrent.Future<List<Item>> chanF = null;
+            if (thin && !titleQs.isEmpty()) {
+                final String cq = titleQs.get(0);
+                chanF = pool.submit(new java.util.concurrent.Callable<List<Item>>() {
+                    @Override
+                    public List<Item> call() throws IOException {
+                        return webChannels(cq);
+                    }
+                });
+            }
+            // the first rows, while the second round loads
+            if (progress != null) progress.partial(mix.page(false, null));
+            long tFirst = android.os.SystemClock.uptimeMillis() - t0;
             long until = t1 + Config.i("youtube.similar.secondMs", 5000);
+            int found = 0;
+            int titleAt = 0;
+            // Title searches are collected before the neighbor lists, so a slow neighbor cannot eat their budget.
+            for (java.util.concurrent.Future<List<Item>> f : titleFinds) {
+                String q = titleAt < titleQs.size() ? titleQs.get(titleAt) : "";
+                titleAt++;
+                try {
+                    mix.addTitleSearch(await(f, until), q, 0.55);
+                    found++;
+                } catch (IOException e) {
+                    Log.w(TAG, "more like: a title search failed: " + e.getMessage());
+                }
+            }
             int got = 0;
             for (java.util.concurrent.Future<WebRelated> f : hops) {
                 try {
                     WebRelated h = await(f, until);
-                    mix.add(h.items, 0.6);
+                    if (thin) mix.addHop(h.items, 0.6);
+                    else mix.add(h.items, 0.6, false);
                     mix.avatar(h.ownerId, h.ownerAvatar);
                     got++;
                 } catch (IOException e) {
@@ -1159,11 +1551,10 @@ final class YouTubeSource extends Source {
                 }
             }
             long tHops = android.os.SystemClock.uptimeMillis() - t0;
-            int found = 0;
             for (java.util.concurrent.Future<List<Item>> f : finds) {
                 try {
                     List<Item> l = await(f, until);
-                    mix.addFound(l, Config.i("youtube.similar.searchWeight", 30) / 100.0);
+                    mix.addFound(l, Config.i("youtube.similar.searchWeight", 15) / 100.0);
                     found++;
                 } catch (IOException e) {
                     Log.w(TAG, "more like: a search failed: " + e.getMessage());
@@ -1179,11 +1570,95 @@ final class YouTubeSource extends Source {
                     Log.w(TAG, "more like: a fresh search failed: " + e.getMessage());
                 }
             }
+            int chans = 0;
+            if (chanF != null) {
+                try {
+                    List<Item> l = await(chanF, until);
+                    mix.addChannels(l, Config.i("youtube.similar.channelSearchWeight", 15) / 100.0);
+                    chans = l.size();
+                } catch (IOException e) {
+                    Log.w(TAG, "more like: the channel search failed: " + e.getMessage());
+                }
+            }
+            if (thin && mix.showable(Config.i("youtube.similar.videosPerChannel", 2)) < similarGoal) {
+                Set<String> skip = new HashSet<>(seeds);
+                skip.add(it.id);
+                List<Item> again = new ArrayList<>();
+                for (Item x : mix.videoItems()) {
+                    if (again.size() >= 3) break;
+                    if (x == null || x.id == null || skip.contains(x.id) || !mix.isTitleHit(x.id)) continue;
+                    again.add(x);
+                    skip.add(x.id);
+                }
+                if (again.size() < 3) again.addAll(Discover.expandFrom(mix.videoItems(), mix.evidence(), skip, visit, 3 - again.size()));
+                mix.hopSeeds = again.size();
+                final long untilHop = android.os.SystemClock.uptimeMillis() + Config.i("youtube.similar.secondMs", 5000);
+                List<java.util.concurrent.Future<WebRelated>> moreHops = new ArrayList<>();
+                for (final Item x : again) {
+                    if (android.os.SystemClock.uptimeMillis() >= untilHop) break;
+                    moreHops.add(pool.submit(new java.util.concurrent.Callable<WebRelated>() {
+                        @Override
+                        public WebRelated call() throws IOException {
+                            return relatedCached(x.id, false);
+                        }
+                    }));
+                }
+                for (java.util.concurrent.Future<WebRelated> f : moreHops) {
+                    try {
+                        WebRelated h = await(f, untilHop);
+                        mix.addHop(h.items, 0.5);
+                        mix.avatar(h.ownerId, h.ownerAvatar);
+                        got++;
+                    } catch (IOException e) {
+                        Log.w(TAG, "more like: a further list failed: " + e.getMessage());
+                    }
+                }
+            }
+            if (subsF != null) {
+                try {
+                    await(subsF, until);
+                } catch (IOException e) {
+                    Log.w(TAG, "more like: subscriptions: " + e.getMessage());
+                }
+                mix.subs = subscribedKeys();
+            }
             long tFinds = android.os.SystemClock.uptimeMillis() - t0;
+            // the leading similar channels: their newest videos (and the picture of any that came without one)
+            final List<Mix.Chan> top = mix.topChannels(Config.i("youtube.similar.channelRows", 5));
+            final int perChannel = Config.i("youtube.similar.channelVideos", 8);
+            Map<String, java.util.concurrent.Future<List<Item>>> vids = new java.util.LinkedHashMap<>();
+            for (final Mix.Chan c : top) {
+                vids.put(c.id, pool.submit(new java.util.concurrent.Callable<List<Item>>() {
+                    @Override
+                    public List<Item> call() throws IOException {
+                        return webChannelVideos(c.id, c.name, c.image, perChannel);
+                    }
+                }));
+            }
+            List<java.util.concurrent.Future<WebRelated>> looks = new ArrayList<>();
+            int maxLooks = Config.i("youtube.similar.avatarLookups", 20);
+            for (final String v : mix.needAvatar(Config.i("youtube.similar.channelTiles", 12)).values()) {
+                if (looks.size() >= maxLooks) break;
+                looks.add(pool.submit(new java.util.concurrent.Callable<WebRelated>() {
+                    @Override
+                    public WebRelated call() throws IOException {
+                        return webOwner(v);
+                    }
+                }));
+            }
+            long until2 = android.os.SystemClock.uptimeMillis() + Config.i("youtube.similar.channelVideosMs", 2500);
+            Map<String, List<Item>> channelVideos = new HashMap<>();
+            for (Map.Entry<String, java.util.concurrent.Future<List<Item>>> e : vids.entrySet()) {
+                try {
+                    channelVideos.put(e.getKey(), await(e.getValue(), until2));
+                } catch (IOException ex) {
+                    Log.w(TAG, "more like: a channel's videos failed: " + ex.getMessage());
+                }
+            }
             int looked = 0;
             for (java.util.concurrent.Future<WebRelated> f : looks) {
                 try {
-                    WebRelated o = await(f, until);
+                    WebRelated o = await(f, until2);
                     if (!o.ownerAvatar.isEmpty()) looked++;
                     mix.avatar(o.ownerId, o.ownerAvatar);
                 } catch (IOException e) {
@@ -1191,16 +1666,25 @@ final class YouTubeSource extends Source {
                 }
             }
             long tPage0 = android.os.SystemClock.uptimeMillis();
-            Item.Page page = mix.page(true);
+            Item.Page page = mix.page(true, channelVideos);
+            mix.remember();
             long tPage = android.os.SystemClock.uptimeMillis() - tPage0;
-            saveLeads(it.id, mix.leads);
-            Log.i(TAG, "more like " + it.id + ": tv " + (tv == null ? "-" : tv.size()) + ", web "
+            Log.i(TAG, "more like " + it.id + " (visit " + visit + "): tv " + (tv == null ? "-" : tv.size()) + ", web "
                     + (web == null ? "-" : web.items.size()) + " in " + (t1 - t0) + " ms, first rows at " + tFirst + " ms; " + got + "/" + seeds.size()
                     + " second lists by " + tHops + " ms; " + found + "/" + Math.min(nSearch, queries.size()) + " searches, " + freshFound + "/"
-                    + freshFinds.size() + " fresh by " + tFinds + " ms; " + looked + "/" + looks.size()
-                    + " pictures looked up; " + mix.summary + " (ranked in " + tPage + " ms) in " + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
-            if (mix.descriptor != null) Log.i(TAG, "more like " + it.id + ": descriptor in " + tMeta + " ms: "
-                    + mix.descriptor.summary(12) + "; searches " + queries + "; top " + mix.top);
+                    + freshFinds.size() + " fresh, " + chans + " channels searched by " + tFinds + " ms; " + channelVideos.size() + "/" + top.size()
+                    + " channel video lists, " + looked + "/" + looks.size() + " pictures; " + mix.summary + " (ranked in " + tPage + " ms) in "
+                    + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
+            Log.i(TAG, "more like rank: visit=" + visit + " phrases=" + mix.focusSubject.phrases.size()
+                    + " entities=" + (mix.focusSubject.cardEntities.size() + mix.focusSubject.listEntities.size())
+                    + " hops=" + got
+                    + " searches=" + found + " fresh=" + freshFound + " kept=" + mix.keptVideos
+                    + " dupes=" + mix.droppedDupes + " shorts=" + mix.droppedShorts + " offFocus=" + mix.droppedOff
+                    + " seen=" + mix.droppedSeen + " cap=" + mix.droppedCap
+                    + " search=" + mix.searchKept + "/" + mix.searchIn + " loose=" + mix.searchLoose
+                    + " hopSeeds=" + mix.hopSeeds + " hopKept=" + mix.hopKept + " hopOff=" + mix.hopOff
+                    + " channels=" + mix.keptChannels + " supply=" + (mix.shortSupply ? "short" : "ok")
+                    + " rankMs=" + tPage + " metaMs=" + tMeta);
             return page;
         } finally {
             pool.shutdownNow();
@@ -1237,7 +1721,7 @@ final class YouTubeSource extends Source {
         }
     }
 
-    /** The rows of one "More like this" page, built from the ranked channels. */
+    /** The rows of one "More like this" page: the videos nearest the source, then the similar channels. */
     private final class Mix {
         final Item of;
         final String srcId, srcName, srcKey;
@@ -1245,16 +1729,25 @@ final class YouTubeSource extends Source {
         final Similar sim;
         final Descriptor.Weights weights = descriptorWeights();
         final Fresh.Tune tune = homeTune();
-        /** Channel keys that led the previous More like this for this video. */
-        final Set<String> shown;
-        /** Channel keys leading the page just built, saved for the next visit. */
-        final List<String> leads = new ArrayList<>();
+        final int visit;
+        final long now = System.currentTimeMillis();
+        final Seen seen = seen();
+        /** Channel keys (lower-case names) the account follows. */
+        Set<String> subs = subscribedKeys();
         /** What the video says it is about (null: not known, the lists alone rank). */
         Descriptor descriptor;
         /** Search snippets by video id (searches only). */
         final Map<String, String> snippets = new java.util.concurrent.ConcurrentHashMap<>();
         /** Channels (group keys) in the related lists, as opposed to found only by a search. */
         final Set<String> related = java.util.Collections.synchronizedSet(new HashSet<String>());
+        /** The related lists' videos by id. {@code videoPos} is the best list place; {@code videoLists} how many lists. */
+        final Map<String, Item> videos = new java.util.LinkedHashMap<>();
+        final Map<String, Double> videoPos = new HashMap<>();
+        final Map<String, Integer> videoLists = new HashMap<>();
+        final Map<String, Double> videoScore = new HashMap<>();
+        /** Channels from the channel search, by key, with their score. */
+        final Map<String, Item> searched = new java.util.LinkedHashMap<>();
+        final Map<String, Double> searchedScore = new HashMap<>();
         /** The first new channels of the last page, for the log. */
         String top = "";
         /** Films and shows (see movieOf), kept apart from the channels: by title page, best first. */
@@ -1263,38 +1756,56 @@ final class YouTubeSource extends Source {
         final Set<String> movieTitles = new HashSet<>();
         /** Channel pictures by channel id, from any list that carried one (the same channel's TV tiles do not). */
         final Map<String, String> avatars = new HashMap<>();
-        /** Channel tiles of the last page still without a picture: channel id to one of its videos. */
-        final Map<String, String> needAvatar = new java.util.LinkedHashMap<>();
         String summary = "";
+        int keptVideos, keptChannels, droppedDupes, droppedShorts, droppedOff, droppedSeen, droppedCap;
+        int searchIn, searchKept, searchLoose, hopSeeds, hopKept, hopOff;
+        boolean shortSupply;
+        /** Video ids returned by a search for this title's own name. They stay on topic. */
+        final Set<String> titleHits = new HashSet<>();
+        final List<String> titleQueries = new ArrayList<>();
+        /** Subject of the opened video, from its title, linked games, and the related titles gathered so far. */
+        Discover.Subject focusSubject = new Discover.Subject();
+        /** What the last complete page put in front, recorded as shown by {@link #remember}. */
+        final List<String> shownKeys = new ArrayList<>();
 
-        Mix(Item of, String srcId, String srcName, List<HiddenChannels.Entry> hidden, Set<String> shown) {
+        Mix(Item of, String srcId, String srcName, List<HiddenChannels.Entry> hidden, int visit) {
             this.of = of;
             this.srcId = srcId;
             this.srcName = srcName;
             this.srcKey = srcName.toLowerCase(java.util.Locale.ROOT).trim();
             this.hidden = hidden;
-            this.shown = shown == null ? new HashSet<String>() : shown;
+            this.visit = visit;
             tune.haveMatch = false;
             this.sim = new Similar(new Similar.Key() {
                 @Override
                 public String of(Item x) {
                     if (x.id.equals(Mix.this.of.id)) return null;
-                    String n = x.channel != null && !x.channel.title.equals("Channel") ? x.channel.title : channelName(x.subtitle);
-                    if (n.isEmpty() || n.matches("(?i).*\\d.*\\b(views?|watching|ago)\\b.*")) return null;
-                    return n.toLowerCase(java.util.Locale.ROOT).trim();
+                    return channelKeyOf(x);
                 }
             });
         }
 
-        /** One related list: films and shows to the movie row (scored like channels), the creators' videos to the ranking. */
-        void add(List<Item> list, double w) {
-            List<Item> videos = new ArrayList<>();
+        /**
+         * One related list: films and shows to the movie row (scored like channels), the creators' videos to the
+         * channel ranking and, each by its place in the list, to the video row.
+         */
+        void add(List<Item> list, double w, boolean direct) {
+            List<Item> vs = new ArrayList<>();
+            Set<String> once = new HashSet<>();
             for (int pos = 0; pos < list.size(); pos++) {
                 Item x = list.get(pos);
                 Item m = movieOf(x);
                 if (m == null) {
-                    videos.add(x);
+                    vs.add(x);
                     if (x.channel != null) avatar(x.channel.id, x.channel.image);
+                    if (!x.id.equals(of.id) && videoId(x) && once.add(x.id)) {
+                        double s = (direct ? w : w * 0.5) / (1 + 0.06 * pos);
+                        Double old = videoPos.get(x.id);
+                        if (old == null || s > old) videoPos.put(x.id, s);
+                        Integer n = videoLists.get(x.id);
+                        videoLists.put(x.id, n == null ? 1 : n + 1);
+                        if (!videos.containsKey(x.id)) videos.put(x.id, x);
+                    }
                     continue;
                 }
                 double[] sc = movieScore.get(m.id);
@@ -1307,11 +1818,105 @@ final class YouTubeSource extends Source {
                 }
                 sc[0] += w * (pos < 8 ? 1.5 : 1.0);
             }
-            sim.add(videos, w);
-            for (Item x : videos) {
+            sim.add(vs, w);
+            for (Item x : vs) {
                 String k = sim.keyOf(x);
                 if (k != null) related.add(k);
             }
+        }
+
+        /** How many gathered videos are still on this video's subject. */
+        int onTopicCount() {
+            return showable(Integer.MAX_VALUE);
+        }
+
+        /**
+         * How many on-topic videos the row could show at {@code maxPer} per channel. A title-search hit counts
+         * even when the stricter subject test would drop it.
+         */
+        int showable(int maxPer) {
+            Discover.Subject s = evidence();
+            Map<String, Integer> per = new HashMap<>();
+            int n = 0;
+            synchronized (this) {
+                for (Item x : videos.values()) {
+                    if (x == null || x.id == null) continue;
+                    if (!titleHits.contains(x.id) && !Discover.onSubject(s, x.title)) continue;
+                    String k = channelKeyOf(x);
+                    String ck = k == null ? x.id : k;
+                    int c = per.containsKey(ck) ? per.get(ck) : 0;
+                    if (maxPer > 0 && c >= maxPer) continue;
+                    per.put(ck, c + 1);
+                    n++;
+                }
+            }
+            return n;
+        }
+
+        boolean isTitleHit(String id) {
+            return id != null && titleHits.contains(id);
+        }
+
+        /**
+         * Every video a title-name search returned. The query is that video's own name, so the hits are on topic
+         * even when the stricter subject test, built from a noisy related column, would reject them.
+         */
+        void addTitleSearch(List<Item> list, String query, double w) {
+            if (list == null || list.isEmpty()) return;
+            if (query != null && !query.isEmpty() && !titleQueries.contains(query)) titleQueries.add(query);
+            List<Item> keep = new ArrayList<>();
+            for (Item x : list) {
+                if (x == null || x.id == null || !videoId(x)) continue;
+                searchIn++;
+                titleHits.add(x.id);
+                if (!Discover.searchHit(query, x.title)) searchLoose++;
+                keep.add(x);
+                searchKept++;
+            }
+            if (!keep.isEmpty()) add(keep, w, false);
+        }
+
+        /** A neighbor's related list: keep a video that is on the subject or that matches a title search. */
+        void addHop(List<Item> list, double w) {
+            if (list == null || list.isEmpty()) return;
+            Discover.Subject s = evidence();
+            List<Item> keep = new ArrayList<>();
+            for (Item x : list) {
+                if (x == null || x.id == null) continue;
+                boolean ok = Discover.onSubject(s, x.title);
+                boolean byTitle = false;
+                if (!ok) {
+                    for (String q : titleQueries) {
+                        if (Discover.searchHit(q, x.title)) {
+                            ok = true;
+                            byTitle = true;
+                            break;
+                        }
+                    }
+                }
+                if (!ok) {
+                    hopOff++;
+                    continue;
+                }
+                // the final score keeps a title-search hit; a hop that only matched that way has to be recorded too
+                if (byTitle) titleHits.add(x.id);
+                hopKept++;
+                keep.add(x);
+            }
+            if (!keep.isEmpty()) add(keep, w, false);
+        }
+
+        synchronized List<Item> videoItems() {
+            return new ArrayList<>(videos.values());
+        }
+
+        /** Search hits that name the subject join the video row. Off-topic hits stay out. */
+        void addOnTopic(List<Item> list, double w) {
+            if (list == null || list.isEmpty()) return;
+            Discover.Subject s = evidence();
+            List<Item> keep = new ArrayList<>();
+            for (Item x : list) if (x != null && Discover.onSubject(s, x.title)) keep.add(x);
+            if (!keep.isEmpty()) add(keep, w, false);
         }
 
         /** A search's videos: ranked like a related list's, but their channels are found only by searching. */
@@ -1321,14 +1926,22 @@ final class YouTubeSource extends Source {
         }
 
         /**
-         * A "this month" search: recent videos, often from small channels. They keep a full descriptor fit (the
-         * upload filter already narrowed them; a miss still scores low) instead of the half fit of a broad search.
+         * A keyword search used only as a fallback. Its channels stay "found by search" and never count as co-watch,
+         * so a shared word cannot outrank viewers who actually watch the two videos together.
          */
         void addFresh(List<Item> list, double w) {
             addFound(list, w);
-            for (Item x : list) {
-                String k = sim.keyOf(x);
-                if (k != null) related.add(k);
+        }
+
+        /** A channel search's channels, best first: candidates for the channel rows even without a video yet. */
+        synchronized void addChannels(List<Item> list, double w) {
+            for (int pos = 0; pos < list.size(); pos++) {
+                Item c = list.get(pos);
+                String k = c.title.toLowerCase(java.util.Locale.ROOT).trim();
+                if (k.isEmpty() || searched.containsKey(k)) continue;
+                searched.put(k, c);
+                searchedScore.put(k, w * 1.5 / (1 + 0.1 * pos));
+                avatar(c.id, c.image);
             }
         }
 
@@ -1350,11 +1963,11 @@ final class YouTubeSource extends Source {
                         Config.d("youtube.similar.descriptor.fitWeight", 2), Config.d("youtube.similar.descriptor.miss", 0.6));
             }
             tune.haveMatch = descriptor != null;
-            Fresh.tune(all, shown, tune);
+            Fresh.tune(all, null, tune);
             return all;
         }
 
-        void avatar(String cid, String url) {
+        synchronized void avatar(String cid, String url) {
             if (cid != null && cid.startsWith("UC") && url != null && !url.isEmpty() && !avatars.containsKey(cid)) avatars.put(cid, url);
         }
 
@@ -1385,10 +1998,8 @@ final class YouTubeSource extends Source {
             return "";
         }
 
-        private boolean isHidden(Similar.Group g, String id) {
-            if (hidden.isEmpty()) return false;
-            String name = g.items.isEmpty() ? g.key : channelName(g.items.get(0).subtitle);
-            return HiddenChannels.contains(hidden, id(), new String[]{id, name});
+        private boolean isHidden(String id, String name) {
+            return !hidden.isEmpty() && HiddenChannels.contains(hidden, id(), new String[]{id, name});
         }
 
         /** Videos to ask for their own related lists: the first of each other channel, alternating the two lists. */
@@ -1402,76 +2013,415 @@ final class YouTubeSource extends Source {
                 String k = sim.keyOf(x);
                 if (k == null || x.kind != Item.VIDEO) continue;
                 Similar.Group g = sim.group(k);
-                if (g == null || isSource(idOf(g), k) || isHidden(g, idOf(g)) || !chans.add(k)) continue;
+                if (g == null || isSource(idOf(g), k) || isHidden(idOf(g), nameOf(g)) || !chans.add(k)) continue;
                 out.add(x.id);
             }
             return out;
         }
 
-        Item.Page page(boolean complete) {
-            List<Item> lead = new ArrayList<>(), chans = new ArrayList<>(), own = new ArrayList<>(), more = new ArrayList<>();
-            List<List<Item>> rest = new ArrayList<>();
-            int newChannels = 0;
-            needAvatar.clear();
-            leads.clear();
-            int maxLead = Config.i("youtube.similar.channels", 30), maxOwn = Config.i("youtube.similar.ownVideos", 6);
-            StringBuilder topLog = new StringBuilder();
+        private String nameOf(Similar.Group g) {
+            if (g.items.isEmpty()) return g.key;
+            Item first = g.items.get(0);
+            return first.channel != null && !first.channel.title.equals("Channel") ? first.channel.title : channelName(first.subtitle);
+        }
+
+        /** One candidate similar channel: from the lists (with its videos there) and/or the channel search. */
+        final class Chan {
+            final String key;
+            String id = "", name = "", image = "", subs = "";
+            double score;
+            final List<Item> items = new ArrayList<>();
+            boolean known;
+
+            Chan(String key) {
+                this.key = key;
+            }
+        }
+
+        /**
+         * Other channels, best first: list score, plus the channel search's; then pushed down for being shown
+         * before, watched or followed (followed ones lose most), and near-equal ones reshuffled for this visit.
+         * The source channel and hidden channels are left out.
+         */
+        synchronized List<Chan> channels() {
+            Map<String, Chan> byKey = new java.util.LinkedHashMap<>();
             for (Similar.Group g : ranked()) {
                 String cid = idOf(g);
-                if (isSource(cid, g.key)) {
-                    for (Item x : g.items) if (own.size() < maxOwn) own.add(x);
+                if (isSource(cid, g.key) || isHidden(cid, nameOf(g))) continue;
+                Chan c = new Chan(g.key);
+                c.id = cid;
+                c.name = nameOf(g);
+                c.score = g.score;
+                c.items.addAll(g.items);
+                byKey.put(g.key, c);
+            }
+            for (Map.Entry<String, Item> e : searched.entrySet()) {
+                Item s = e.getValue();
+                if (isSource(s.id, e.getKey()) || isHidden(s.id, s.title)) continue;
+                Chan c = byKey.get(e.getKey());
+                double w = searchedScore.get(e.getKey());
+                if (c == null) {
+                    double fit = descriptor == null ? 1 : descriptor.matchText(s.title);
+                    if (descriptor != null && fit < Config.d("youtube.similar.channelSearchMinFit", 0.34)) continue;
+                    c = new Chan(e.getKey());
+                    c.name = s.title;
+                    c.score = Math.min(0.35, w * fit);
+                    byKey.put(e.getKey(), c);
+                } else {
+                    c.score += Math.min(0.25, w * 0.3);
+                }
+                if (c.id.isEmpty()) c.id = s.id;
+                if (!"Channel".equals(s.subtitle)) c.subs = s.subtitle;
+            }
+            final double subsFactor = Config.d("youtube.similar.subscribedFactor", 0.35);
+            List<Chan> out = seen.order(new ArrayList<>(byKey.values()), new Seen.Keyed<Chan>() {
+                @Override
+                public String key(Chan c) {
+                    return "c:" + c.key;
+                }
+
+                @Override
+                public double score(Chan c) {
+                    return subs.contains(c.key) ? c.score * subsFactor : c.score;
+                }
+            }, now, Config.d("youtube.similar.seenStrength", 1.5), Config.d("youtube.similar.spread", 0.3), visit);
+            for (Chan c : out) {
+                c.image = avatars.containsKey(c.id) ? avatars.get(c.id) : "";
+                c.known = seen.known("c:" + c.key) || subs.contains(c.key);
+            }
+            return out;
+        }
+
+        /** Channels of the videos already chosen, in that order. */
+        List<Chan> channelsFor(List<Item> chosen) {
+            Map<String, Chan> by = new java.util.LinkedHashMap<>();
+            for (Item x : chosen) {
+                String key = channelKeyOf(x);
+                String cid = x.channel != null && x.channel.id.startsWith("UC") ? x.channel.id : "";
+                if (key == null || cid.isEmpty() || isSource(cid, key) || isHidden(cid, x.channel.title)) continue;
+                Chan have = by.get(key);
+                if (have != null) {
+                    have.items.add(x);
                     continue;
                 }
-                if (isHidden(g, cid)) continue;
-                if (lead.size() >= maxLead) {
-                    rest.add(g.items);
-                    continue;
+                Chan c = new Chan(key);
+                c.id = cid;
+                c.name = x.channel.title.equals("Channel") ? channelName(x.subtitle) : x.channel.title;
+                c.score = videoScore.containsKey(x.id) ? videoScore.get(x.id) : 0;
+                c.items.add(x);
+                by.put(key, c);
+            }
+            List<Chan> out = new ArrayList<>(by.values());
+            for (Chan c : out) {
+                c.image = avatars.containsKey(c.id) ? avatars.get(c.id) : "";
+                c.known = seen.known("c:" + c.key) || subs.contains(c.key);
+            }
+            return out;
+        }
+
+        /** The first {@code n} similar channels with a channel id (the ones that get rows of their own). */
+        List<Chan> topChannels(int n) {
+            List<Chan> out = new ArrayList<>();
+            for (Chan c : channelsFor(leadingVideos())) {
+                if (out.size() >= n) break;
+                if (c.id.startsWith("UC")) out.add(c);
+            }
+            return out;
+        }
+
+        /** Channel tiles among the first {@code n} still without a picture: channel id to one of its videos. */
+        Map<String, String> needAvatar(int n) {
+            Map<String, String> out = new java.util.LinkedHashMap<>();
+            int i = 0;
+            for (Chan c : channelsFor(leadingVideos())) {
+                if (!c.id.startsWith("UC")) continue;
+                if (i++ >= n) break;
+                if (!c.image.isEmpty() || c.items.isEmpty()) continue;
+                String v = c.items.get(0).id;
+                if (v.matches("[A-Za-z0-9_-]{11}")) out.put(c.id, v);
+            }
+            return out;
+        }
+
+        /** A fallback tile needs an on-topic video, or a title-search hit that names the subject. */
+        private boolean onTopicChannel(Chan c) {
+            if (c.items.isEmpty()) return Discover.onSubject(focusSubject, c.name);
+            for (Item v : c.items) if (v != null && Discover.onSubject(focusSubject, v.title)) return true;
+            return false;
+        }
+
+        private Item tileOf(Chan c) {
+            String sub = !c.known ? (c.subs.isEmpty() ? "New to you" : "New to you · " + c.subs) : c.subs.isEmpty() ? "Channel" : c.subs;
+            return new Item(Item.CHANNEL, c.id, c.name.isEmpty() ? "Channel" : c.name, sub, c.image, "", "");
+        }
+
+        /** Videos best first after the seen-history (pushed down when shown or watched) and this visit's shuffle. */
+        private List<Item> orderVideos(List<Item> in, final Map<String, Double> score) {
+            final Map<String, Integer> pos = new HashMap<>();
+            for (int i = 0; i < in.size(); i++) if (!pos.containsKey(in.get(i).id)) pos.put(in.get(i).id, i);
+            return seen.order(in, new Seen.Keyed<Item>() {
+                @Override
+                public String key(Item x) {
+                    return "v:" + x.id;
                 }
-                newChannels++;
-                if (leads.size() < 8) leads.add(g.key);
-                if (newChannels <= 10) topLog.append(newChannels > 1 ? ", " : "").append(g.key)
-                        .append(String.format(java.util.Locale.ROOT, " %.2f/%.2f", g.score, g.match));
-                lead.add(g.items.get(0));
-                if (g.items.size() > 1) rest.add(g.items.subList(1, g.items.size()));
-                if (!cid.isEmpty() && chans.size() < Config.i("youtube.similar.channelTiles", 20)) {
-                    Item first = g.items.get(0);
-                    String name = first.channel != null && !first.channel.title.equals("Channel") ? first.channel.title
-                            : channelName(first.subtitle);
-                    Item c = channelTile(cid, name);
-                    String img = avatars.containsKey(cid) ? avatars.get(cid) : "";
-                    if (img.isEmpty() && first.id.matches("[A-Za-z0-9_-]{11}")) needAvatar.put(cid, first.id);
-                    c = new Item(Item.CHANNEL, cid, c.title, "Channel", img, "", "");
-                    chans.add(c);
+
+                @Override
+                public double score(Item x) {
+                    Double s = score == null ? null : score.get(x.id);
+                    return s != null ? s : 1.0 / (1 + 0.1 * pos.get(x.id));
+                }
+            }, now, Config.d("youtube.similar.seenStrength", 1.5), Config.d("youtube.similar.spread", 0.3), visit);
+        }
+
+        /**
+         * The page. More like this video: the related lists' videos, at most two per channel. Similar channels: a
+         * row of channel tiles, then for the leading ones a row each with the channel and its newest videos
+         * ({@code channelVideos}, by channel id, when they came in; otherwise the ones the lists named). Then films,
+         * a short row from the source channel and, once complete, more from the similar channels as the grid.
+         */
+        synchronized Item video(String id) {
+            return videos.get(id);
+        }
+
+        /**
+         * List place and length, inside the opened video's subject. A second list adds a little, because it is
+         * another recommendation response, not a separate audience. A short clip loses to a long video of that subject.
+         */
+        /** Title, linked games, and the related titles gathered so far. Not another video's list. */
+        Discover.Subject evidence() {
+            List<String> titles = new ArrayList<>();
+            synchronized (this) {
+                for (Item x : videos.values()) if (x.title != null) titles.add(x.title);
+            }
+            List<String> topics = descriptor == null ? new ArrayList<String>() : new ArrayList<>(descriptor.topics);
+            return Discover.evidence(java.util.Collections.singletonList(of.title), titles, topics);
+        }
+
+        private void rescoreVideos() {
+            long seedSec = Fresh.durationSec(of.badge);
+            focusSubject = evidence();
+            synchronized (this) {
+                for (Map.Entry<String, Item> e : videos.entrySet()) {
+                    Item x = e.getValue();
+                    int lists = videoLists.containsKey(x.id) ? videoLists.get(x.id) : 1;
+                    double place = videoPos.containsKey(x.id) ? videoPos.get(x.id) : 0;
+                    long dur = Fresh.durationSec(x.badge);
+                    if (seedSec >= 15 * 60 && dur > 0 && dur < 3 * 60) {
+                        videoScore.put(x.id, -5.0);
+                        continue;
+                    }
+                    // A title-name search hit stays. The related column's subject test was rejecting those hits.
+                    if (!titleHits.contains(x.id) && !Discover.onSubject(focusSubject, x.title)) {
+                        videoScore.put(x.id, -5.0);
+                        continue;
+                    }
+                    double agree = lists >= 2 ? 0.25 : 0;
+                    videoScore.put(x.id, place + Fresh.durationAffinity(seedSec, dur) + agree + 0.45);
                 }
             }
-            // more from the new channels: round robin by rank, so no channel takes over
+        }
+
+        /** On-subject videos not already shown, longest-fitting first. Recomputed as lists arrive. */
+        List<Item> leadingVideos() {
+            rescoreVideos();
+            List<Item> pool = new ArrayList<>();
+            synchronized (this) {
+                for (Item x : videos.values()) {
+                    String k = channelKeyOf(x);
+                    String cid = x.channel != null && x.channel.id.startsWith("UC") ? x.channel.id : "";
+                    if (k != null && isHidden(cid, x.channel != null ? x.channel.title : channelName(x.subtitle))) continue;
+                    pool.add(x);
+                }
+            }
+            List<Item> nearest = new ArrayList<>();
+            Map<String, Integer> perChan = new HashMap<>();
+            Set<String> works = new HashSet<>();
+            int maxVideos = Config.i("youtube.similar.videoRow", 20), maxPer = Config.i("youtube.similar.videosPerChannel", 2);
+            droppedDupes = 0;
+            droppedShorts = 0;
+            droppedOff = 0;
+            droppedSeen = 0;
+            droppedCap = 0;
+            List<Item> rankedVideos = new ArrayList<>(pool);
+            final Map<String, Double> scoreSnap = new HashMap<>();
+            for (Item x : rankedVideos) {
+                if (x == null || x.id == null) continue;
+                double s = videoScore.containsKey(x.id) ? videoScore.get(x.id) : 0;
+                if (Double.isNaN(s)) s = Double.NEGATIVE_INFINITY;
+                scoreSnap.put(x.id, s);
+            }
+            java.util.Collections.sort(rankedVideos, new java.util.Comparator<Item>() {
+                @Override
+                public int compare(Item a, Item b) {
+                    if (a == b) return 0;
+                    if (a == null || a.id == null) return 1;
+                    if (b == null || b.id == null) return -1;
+                    double as = scoreSnap.containsKey(a.id) ? scoreSnap.get(a.id) : 0;
+                    double bs = scoreSnap.containsKey(b.id) ? scoreSnap.get(b.id) : 0;
+                    return HomeFeed.compareScore(bs, as, a.id, b.id);
+                }
+            });
+            long seedSec = Fresh.durationSec(of.badge);
+            List<Item> overCap = new ArrayList<>();
+            for (Item x : rankedVideos) {
+                if (nearest.size() >= maxVideos) break;
+                double sc = videoScore.containsKey(x.id) ? videoScore.get(x.id) : 0;
+                if (sc < 0) {
+                    long dur = Fresh.durationSec(x.badge);
+                    if (seedSec >= 15 * 60 && dur > 0 && dur < 3 * 60) droppedShorts++;
+                    else droppedOff++;
+                    continue;
+                }
+                if (seen.wasWatched("v:" + x.id) || seen.known("v:" + x.id)) {
+                    droppedSeen++;
+                    continue;
+                }
+                String work = Discover.workKey(x.title);
+                if (!work.isEmpty() && !works.add(work)) {
+                    droppedDupes++;
+                    continue;
+                }
+                String k = channelKeyOf(x);
+                String ck = k == null ? "?" + x.id : k;
+                int n = perChan.containsKey(ck) ? perChan.get(ck) : 0;
+                if (n >= maxPer) {
+                    overCap.add(x);
+                    continue;
+                }
+                perChan.put(ck, n + 1);
+                nearest.add(x);
+            }
+            // A full related column already fills the row at two per channel. A niche series is often one channel,
+            // so the cap yields only when that would leave the row under eight.
+            if (nearest.size() < 8) {
+                for (Item x : overCap) {
+                    if (nearest.size() >= 8) break;
+                    nearest.add(x);
+                }
+            }
+            int usedExtra = 0;
+            Set<String> taken = new HashSet<>();
+            for (Item x : nearest) if (x.id != null) taken.add(x.id);
+            for (Item x : overCap) if (x.id != null && taken.contains(x.id)) usedExtra++;
+            droppedCap = overCap.size() - usedExtra;
+            keptVideos = nearest.size();
+            shortSupply = nearest.size() < Math.min(4, maxVideos);
+            return nearest;
+        }
+
+        Item.Page page(boolean complete, Map<String, List<Item>> channelVideos) {
+            shownKeys.clear();
+            Set<String> used = new HashSet<>();
+            List<Item> own = new ArrayList<>();
+            int maxOwn = Config.i("youtube.similar.ownVideos", 6);
+            List<Item> nearest = leadingVideos();
+            for (Item x : nearest) used.add(x.id);
+            // channels follow the videos. They are not a separate search, and a new channel does not outrank a good one.
+            List<Chan> chans = channelsFor(nearest);
+            List<Item> tiles = new ArrayList<>();
+            List<Item.Shelf> chanRows = new ArrayList<>();
+            int maxTiles = Config.i("youtube.similar.channelTiles", 12), rows = Config.i("youtube.similar.channelRows", 5);
+            int perRow = Config.i("youtube.similar.channelRowVideos", 6);
+            StringBuilder topLog = new StringBuilder();
+            List<List<Item>> rest = new ArrayList<>();
+            for (Chan c : chans) {
+                if (!c.id.startsWith("UC")) {
+                    if (!c.items.isEmpty()) rest.add(c.items);
+                    continue;
+                }
+                if (tiles.size() >= maxTiles) {
+                    rest.add(c.items);
+                    continue;
+                }
+                Item tile = tileOf(c);
+                tiles.add(tile);
+                if (tiles.size() <= 8) shownKeys.add("c:" + c.key);
+                if (tiles.size() <= 10) topLog.append(tiles.size() > 1 ? ", " : "").append(c.key)
+                        .append(String.format(java.util.Locale.ROOT, " %.2f%s", c.score, c.known ? "" : " new"));
+                if (chanRows.size() < rows) {
+                    List<Item> vs = channelVideos != null && channelVideos.containsKey(c.id) && !channelVideos.get(c.id).isEmpty()
+                            ? channelVideos.get(c.id) : c.items;
+                    List<Item> row = new ArrayList<>();
+                    row.add(tile);
+                    long seedSecRow = Fresh.durationSec(of.badge);
+                    for (Item v : vs) {
+                        if (row.size() > perRow) break;
+                        if (v.kind == Item.PAGE || !used.add(v.id)) continue;
+                        long dur = Fresh.durationSec(v.badge);
+                        if (seedSecRow >= 15 * 60 && dur > 0 && dur < 3 * 60) continue;
+                        if (!Discover.onSubject(focusSubject, v.title)) continue;
+                        row.add(v);
+                    }
+                    if (row.size() > 1 || complete) chanRows.add(new Item.Shelf("Similar channel: " + tile.title, row));
+                } else {
+                    rest.add(c.items);
+                }
+            }
+            // the source channel's own videos (from the lists), not in the video row
+            synchronized (this) {
+                for (Similar.Group g : sim.ranked()) {
+                    if (!isSource(idOf(g), g.key)) continue;
+                    for (Item x : g.items) if (own.size() < maxOwn && !used.contains(x.id)) own.add(x);
+                }
+            }
+            // more from the similar channels: round robin by rank, so no channel takes over
+            List<Item> more = new ArrayList<>();
             int maxMore = Config.i("youtube.similar.moreVideos", 40);
             for (int round = 0; more.size() < maxMore; round++) {
                 boolean any = false;
                 for (List<Item> l : rest) {
                     if (round < l.size()) {
                         any = true;
-                        if (more.size() < maxMore) more.add(l.get(round));
+                        Item x = l.get(round);
+                        if (more.size() < maxMore && x.kind != Item.PAGE && used.add(x.id)) more.add(x);
                     }
                 }
                 if (!any) break;
             }
+            for (int i = 0; i < nearest.size() && i < 8; i++) shownKeys.add("v:" + nearest.get(i).id);
+            if (tiles.size() < 4) {
+                Set<String> haveTiles = new HashSet<>();
+                for (Item t : tiles) if (t.id != null) haveTiles.add(t.id);
+                for (Chan c : channels()) {
+                    if (tiles.size() >= 4) break;
+                    if (!c.id.startsWith("UC") || !haveTiles.add(c.id) || !onTopicChannel(c)) continue;
+                    Item tile = tileOf(c);
+                    tiles.add(tile);
+                    if (tiles.size() <= 8) shownKeys.add("c:" + c.key);
+                }
+            }
+            keptChannels = tiles.size();
             Item.Page p = new Item.Page();
             String src = srcName.isEmpty() ? "this channel" : srcName;
-            if (!lead.isEmpty()) p.shelves.add(new Item.Shelf("New channels like " + src, lead));
-            if (chans.size() >= 2) p.shelves.add(new Item.Shelf("Channels like " + src, chans));
-            List<Item> films = rankedMovies();
+            if (!nearest.isEmpty()) p.shelves.add(new Item.Shelf("More like this video", nearest));
+            if (!tiles.isEmpty()) p.shelves.add(new Item.Shelf("Similar channels", tiles));
+            p.shelves.addAll(chanRows);
+            List<Item> films = new ArrayList<>();
+            for (Item m : rankedMovies()) if (Discover.onSubject(focusSubject, m.title)) films.add(m);
             if (!films.isEmpty()) p.shelves.add(new Item.Shelf("Movies like this", films));
-            if (!own.isEmpty()) p.shelves.add(new Item.Shelf("More from " + src, own));
-            if (complete && !more.isEmpty()) {
-                p.shelves.add(new Item.Shelf("More from these channels", more));
+            List<Item> ownOn = new ArrayList<>();
+            for (Item x : own) if (Discover.onSubject(focusSubject, x.title)) ownOn.add(x);
+            if (!ownOn.isEmpty()) p.shelves.add(new Item.Shelf("More from " + src, ownOn));
+            List<Item> moreOn = new ArrayList<>();
+            for (Item x : more) if (Discover.onSubject(focusSubject, x.title)) moreOn.add(x);
+            if (complete && !moreOn.isEmpty()) {
+                p.shelves.add(new Item.Shelf("More from similar channels", moreOn));
                 p.grid = p.shelves.size() - 1;
             }
             if (p.isEmpty()) p.empty = name() + " lists nothing similar for this video.";
             top = topLog.toString();
-            summary = newChannels + " new channels, " + chans.size() + " channel tiles, " + own.size() + " from the source, "
-                    + more.size() + " more, " + films.size() + " movies";
+            int fresh = 0;
+            for (Item t : tiles) if (t.subtitle.startsWith("New to you")) fresh++;
+            summary = nearest.size() + " similar videos (" + tiles.size() + " channels), " + tiles.size() + " similar channels ("
+                    + fresh + " new to you), " + chanRows.size() + " channel rows, " + ownOn.size() + " from the source, "
+                    + moreOn.size() + " more, " + films.size() + " movies";
             return p;
+        }
+
+        /** The front of the last complete page counts as shown, so the next visit leads with others. */
+        void remember() {
+            for (String k : shownKeys) seen.shown(k, now);
+            saveSeen();
         }
     }
 
@@ -1517,6 +2467,27 @@ final class YouTubeSource extends Source {
 
     static {
         DESCRIBED_SKIP.remove("engagementPanels");
+    }
+
+    /**
+     * A related column, reused for a few minutes. The same video is not fetched twice in one visit, and opening
+     * another screen does not ask again while the viewer is still moving around.
+     */
+    private WebRelated relatedCached(String videoId, boolean described) throws IOException {
+        String key = videoId + (described ? ":d" : "");
+        long now = System.currentTimeMillis();
+        synchronized (relatedCache) {
+            if (now - relatedCacheAt > 10 * 60_000L) relatedCache.clear();
+            WebRelated hit = relatedCache.get(key);
+            if (hit != null) return hit;
+        }
+        WebRelated got = webRelated(videoId, false, described);
+        synchronized (relatedCache) {
+            relatedCache.put(key, got);
+            relatedCacheAt = now;
+            while (relatedCache.size() > 16) relatedCache.remove(relatedCache.keySet().iterator().next());
+        }
+        return got;
     }
 
     /** The web watch data ("next", signed out, as {@link #chapters}): related videos with their channels, and the owner. */
@@ -1711,6 +2682,96 @@ final class YouTubeSource extends Source {
             }
         } catch (JSONException e) {
             throw new IOException("YouTube sent an unreadable search answer");
+        }
+        return out;
+    }
+
+    private static final Set<String> CHANNEL_CAPTURE = new HashSet<>(Arrays.asList("channelRenderer"));
+
+    /**
+     * A web search for channels (the search page's "Channels" filter, signed out) on a topic: each channel with its
+     * picture and subscriber count as its second line. Finds channels no related list names.
+     */
+    private List<Item> webChannels(String query) throws IOException {
+        final List<Item> out = new ArrayList<>();
+        try {
+            JSONObject client = new JSONObject().put("clientName", "WEB").put("clientVersion", WEB_VERSION).put("hl", "en").put("gl", "US");
+            String params = java.net.URLDecoder.decode(Config.s("youtube.similar.channelParams", "EgIQAg%3D%3D"), "UTF-8");
+            JSONObject body = new JSONObject().put("query", query).put("params", params)
+                    .put("context", new JSONObject().put("client", client));
+            Map<String, String> h = new HashMap<>();
+            h.put("User-Agent", Http.DESKTOP_UA);
+            h.put("Origin", "https://www.youtube.com");
+            try (Http.Response r = Http.open(API + "search?prettyPrint=false", h, body.toString().getBytes(StandardCharsets.UTF_8),
+                    "application/json", true)) {
+                JsonReader jr = new JsonReader(new InputStreamReader(r.body, StandardCharsets.UTF_8));
+                JsonScan.scan(jr, CHANNEL_CAPTURE, NONE, SEARCH_SKIP, new JsonScan.Sink() {
+                    @Override
+                    public void onValue(String key, String name, JSONObject v) {
+                        String cid = v.optString("channelId", "");
+                        String title = JsonScan.text(v.optJSONObject("title"));
+                        if (!cid.startsWith("UC") || title.isEmpty()) return;
+                        JSONObject th = v.optJSONObject("thumbnail");
+                        JSONArray ts = th == null ? null : th.optJSONArray("thumbnails");
+                        JSONObject t = ts == null || ts.length() == 0 ? null : ts.optJSONObject(ts.length() - 1);
+                        String img = t == null ? "" : avatarUrl(t.optString("url", ""));
+                        // the web answer puts the subscriber count in videoCountText (the handle in subscriberCountText)
+                        String subs = JsonScan.text(v.optJSONObject("videoCountText"));
+                        if (!subs.contains("subscriber")) subs = JsonScan.text(v.optJSONObject("subscriberCountText"));
+                        if (!subs.contains("subscriber")) subs = "";
+                        out.add(new Item(Item.CHANNEL, cid, title, subs.isEmpty() ? "Channel" : subs, img, "", ""));
+                    }
+                });
+            }
+        } catch (JSONException e) {
+            throw new IOException("YouTube sent an unreadable channel search answer");
+        }
+        return out;
+    }
+
+    private static final Set<String> CHANNEL_VIDEOS_CAPTURE = new HashSet<>(Arrays.asList("lockupViewModel"));
+    private static final Set<String> CHANNEL_VIDEOS_SKIP = new HashSet<>(Arrays.asList("responseContext", "frameworkUpdates",
+            "trackingParams", "clickTrackingParams", "loggingDirectives", "commandMetadata", "accessibility",
+            "header", "microformat", "topbar", "onResponseReceivedActions", "sheetViewModel"));
+
+    /**
+     * A channel's newest videos (its Videos tab on the web, signed out), each tile naming the channel; at most
+     * {@code max}. Shorts and playlists are left out.
+     */
+    private List<Item> webChannelVideos(String channelId, String channelName, String avatar, final int max) throws IOException {
+        final List<Item> out = new ArrayList<>();
+        try {
+            JSONObject client = new JSONObject().put("clientName", "WEB").put("clientVersion", WEB_VERSION).put("hl", "en").put("gl", "US");
+            String params = java.net.URLDecoder.decode(Config.s("youtube.similar.channelVideosParams", "EgZ2aWRlb3PyBgQKAjoA"), "UTF-8");
+            JSONObject body = new JSONObject().put("browseId", channelId).put("params", params)
+                    .put("context", new JSONObject().put("client", client));
+            Map<String, String> h = new HashMap<>();
+            h.put("User-Agent", Http.DESKTOP_UA);
+            h.put("Origin", "https://www.youtube.com");
+            final Item ch = new Item(Item.CHANNEL, channelId, channelName.isEmpty() ? "Channel" : channelName, "Channel", avatar == null ? "" : avatar, "", "");
+            try (Http.Response r = Http.open(API + "browse?prettyPrint=false", h, body.toString().getBytes(StandardCharsets.UTF_8),
+                    "application/json", true)) {
+                JsonReader jr = new JsonReader(new InputStreamReader(r.body, StandardCharsets.UTF_8));
+                try {
+                    JsonScan.scan(jr, CHANNEL_VIDEOS_CAPTURE, NONE, CHANNEL_VIDEOS_SKIP, new JsonScan.Sink() {
+                        @Override
+                        public void onValue(String key, String name, JSONObject v) {
+                            Item x = webLockup(v);
+                            if (x == null || x.kind == Item.PAGE) return;
+                            // the channel's own tab names no channel on its tiles: add it in front of views and age
+                            String sub = x.subtitle.isEmpty() ? ch.title : ch.title + " · " + x.subtitle;
+                            Item y = new Item(x.kind, x.id, x.title, sub, x.image, x.badge, x.extra);
+                            y.channel = ch;
+                            out.add(y);
+                            if (out.size() >= max) throw new OwnerFound();
+                        }
+                    });
+                } catch (OwnerFound enough) {
+                    // the first tiles are all that was asked for
+                }
+            }
+        } catch (JSONException e) {
+            throw new IOException("YouTube sent an unreadable channel answer");
         }
         return out;
     }

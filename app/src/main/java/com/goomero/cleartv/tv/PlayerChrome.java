@@ -18,6 +18,8 @@ import android.widget.TextView;
 
 import com.goomero.cleartv.Panel;
 import com.goomero.cleartv.Ui;
+import com.goomero.cleartv.state.Seek;
+import com.goomero.cleartv.state.UpNext;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -80,6 +82,8 @@ public final class PlayerChrome {
     private final TextView captionView, ccChip;
     private Runnable ccToggle;
     private long scrubTo = -1;
+    /** The seek already sent. Later keypresses step from this, not from a playhead report that has not caught up. */
+    private final Seek seek = new Seek();
     private int accent;
     /** Skip intro: the service's intro markers, or a skip button the web player shows (label + action). */
     private long introStart, introEnd, credits;
@@ -107,8 +111,9 @@ public final class PlayerChrome {
     /** Auto-play next: the next title and how to start it; the countdown card. */
     private String nextTitle;
     private Runnable nextGo;
-    private boolean nextCancelled;
-    private int countdown = -1;
+    private final UpNext upNext = new UpNext();
+    /** Uptime after which the overlay may hide. One deadline, checked by {@link #tick}, not a chain of runnables. */
+    private long hideAt;
     private final LinearLayout nextCard;
     private final TextView nextLine, nextCount;
     /** The card's two remote targets: play now (0) and the Autoplay next switch (1); OK acts on the focused one. */
@@ -118,7 +123,6 @@ public final class PlayerChrome {
     private int nextKeyHeld = -1;
     private Runnable progressSink;
     private long lastProgress;
-    private static final int COUNTDOWN_S = 10;
     private static final long PROGRESS_MS = 15_000;
     /** Runs every second while the player is open: skip chip, next-episode countdown, saved progress. */
     private final Runnable watch = new Runnable() {
@@ -129,20 +133,23 @@ public final class PlayerChrome {
         }
     };
 
-    private final Runnable hide = new Runnable() {
-        @Override
-        public void run() {
-            if (!panel.isShowing() && scrubTo < 0 && target.isPlaying()) {
-                overlay.setVisibility(View.GONE);
-                placeCaption();
-            } else main.postDelayed(this, HIDE_MS);
-        }
-    };
+    private boolean canAutoHide() {
+        return !panel.isShowing() && scrubTo < 0 && target.isPlaying();
+    }
+
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
             update();
-            if (overlay.getVisibility() == View.VISIBLE) main.postDelayed(this, 1000);
+            if (overlay.getVisibility() != View.VISIBLE) return;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (!canAutoHide()) hideAt = now + HIDE_MS;
+            else if (now >= hideAt) {
+                overlay.setVisibility(View.GONE);
+                placeCaption();
+                return;
+            }
+            main.postDelayed(this, 1000);
         }
     };
 
@@ -352,27 +359,18 @@ public final class PlayerChrome {
         c.getSharedPreferences("cleartv", android.content.Context.MODE_PRIVATE).edit().putBoolean("autoplay_next", on).apply();
     }
 
-    private boolean ended;
-
     /**
      * Playback reached the end. With Autoplay next on, the next title starts; with it off (the default) the
      * Up next card stays and waits (OK play now, BACK cancel, BACK again leaves). Nothing next: leave.
      */
     public void onEnded() {
         saveProgress();
-        ended = true;
-        if (nextGo != null && !nextCancelled && autoplayNext(c)) {
-            playNext();
-        } else if (nextGo != null && !nextCancelled) {
-            showNextCard(false);
-        } else {
-            target.exit();
-        }
+        applyNext(upNext.onEnded(nextGo != null, autoplayNext(c)));
     }
 
     private void playNext() {
         if (nextGo == null) return;
-        countdown = -1;
+        upNext.consume();
         nextCard.setVisibility(View.GONE);
         saveProgress();
         Runnable go = nextGo;
@@ -380,12 +378,34 @@ public final class PlayerChrome {
         go.run();
     }
 
+    private void applyNext(UpNext.Step step) {
+        switch (step) {
+            case PLAY:
+                playNext();
+                break;
+            case EXIT:
+                target.exit();
+                break;
+            case SHOW_COUNT:
+                showNextCard(true);
+                break;
+            case SHOW_HOLD:
+                showNextCard(false);
+                break;
+            case HIDE:
+                nextCard.setVisibility(View.GONE);
+                break;
+            default:
+                break;
+        }
+    }
+
     private void showNextCard(boolean counting) {
         if (!countdownVisible()) nextFocus = 0; // a fresh card starts on play now
         nextLine.setText(nextTitle);
         // the two chips sit side by side: → (or ↓) moves to the switch, ← (or ↑) back to play now
         String keys = nextFocus == 0 ? "OK play now · → autoplay · BACK cancel" : "OK switch · ← play now · BACK cancel";
-        nextCount.setText(((counting ? "Starts in " + countdown + " s · " : "") + keys).toUpperCase(Locale.ROOT));
+        nextCount.setText(((counting ? "Starts in " + upNext.seconds() + " s · " : "") + keys).toUpperCase(Locale.ROOT));
         autoChip.setText(autoplayNext(c) ? "AUTOPLAY: ON" : "AUTOPLAY: OFF");
         styleChip(playChip, nextFocus == 0);
         styleChip(autoChip, nextFocus == 1);
@@ -410,8 +430,7 @@ public final class PlayerChrome {
     private void toggleAutoplay() {
         boolean on = !autoplayNext(c);
         setAutoplayNext(c, on);
-        countdown = on ? COUNTDOWN_S : -1;
-        showNextCard(on);
+        applyNext(upNext.toggle(on));
     }
 
     private boolean skipVisible() {
@@ -419,11 +438,11 @@ public final class PlayerChrome {
     }
 
     private boolean countdownVisible() {
-        return nextCard.getVisibility() == View.VISIBLE;
+        return upNext.card();
     }
 
     private void watchTick() {
-        long pos = target.positionMs(), dur = target.durationMs();
+        long pos = shownMs(), dur = target.durationMs();
         boolean playing = target.isPlaying();
         // skip intro: the page's own button, else inside the service's intro markers
         String label = null;
@@ -452,36 +471,7 @@ public final class PlayerChrome {
         } else {
             skipChip.setVisibility(View.GONE);
         }
-        // the next-episode countdown: from the end credits, else the last 10 s
-        if (ended && nextGo != null && !nextCancelled) {
-            // waiting on the card after the end; Autoplay switched on there counts down, then plays next
-            if (countdown >= 0 && autoplayNext(c)) {
-                countdown--;
-                if (countdown <= 0) {
-                    playNext();
-                    return;
-                }
-                showNextCard(true);
-            }
-        } else if (nextGo != null && !nextCancelled && !target.isLive() && dur > 0) {
-            long startAt = credits > 0 && credits < dur ? credits : dur - COUNTDOWN_S * 1000L;
-            boolean auto = autoplayNext(c);
-            if (pos >= startAt && playing && auto) {
-                if (countdown < 0) countdown = COUNTDOWN_S;
-                else countdown--;
-                if (countdown <= 0) {
-                    playNext();
-                    return;
-                }
-                showNextCard(true);
-            } else if (pos >= startAt && playing) {
-                countdown = -1;
-                showNextCard(false);
-            } else if (pos < startAt) {
-                countdown = -1;
-                nextCard.setVisibility(View.GONE);
-            }
-        }
+        applyNext(upNext.tick(nextGo != null, target.isLive(), pos, dur, credits, playing, autoplayNext(c)));
         long now = android.os.SystemClock.uptimeMillis();
         if (playing && progressSink != null && now - lastProgress >= PROGRESS_MS) {
             lastProgress = now;
@@ -508,10 +498,10 @@ public final class PlayerChrome {
         skippedAt = android.os.SystemClock.uptimeMillis();
         // an absolute time, never a step from the position: the next chapter's start (0.5 s early, for players that
         // land on the next keyframe, but never before this chapter's start), or the end for the last chapter
-        final long from = target.positionMs();
+        final long from = shownMs();
         long to = i + 1 < chapters.size() ? Math.max(chapters.start(i) + 1, chapters.start(i + 1) - SEEK_EARLY_MS)
                 : Math.max(0, dur - 1000);
-        target.seekTo(to);
+        userSeek(to);
         Log.i(TAG, (auto ? "auto-skipped" : "skipped") + " sponsor chapter " + (i + 1) + "/" + chapters.size() + " from "
                 + fmtMs(from) + " to " + fmtMs(to) + " (next chapter starts " + (i + 1 < chapters.size() ? fmtMs(chapters.start(i + 1)) : "-") + ")");
         main.postDelayed(new Runnable() {
@@ -530,25 +520,52 @@ public final class PlayerChrome {
         if (isShowing()) update();
     }
 
-    /** A seek the viewer asked for: one that goes back into a sponsor chapter is never skipped automatically. */
-    private void userSeek(long to) {
-        if (chapters != null) {
+    /** Where the bar and the next seek read: the outstanding target while the player is still reporting an older spot. */
+    private long shownMs() {
+        if (scrubTo >= 0) return scrubTo;
+        return seek.display(target.positionMs(), android.os.SystemClock.uptimeMillis());
+    }
+
+    /** Position saved for Continue watching: the spot the viewer asked for, once a seek is in flight. */
+    public long logicalPosition() {
+        return shownMs();
+    }
+
+    /** One step from the outstanding target, so a burst of fast-forward cannot seek back to a stale report. */
+    private void seekBy(long delta) {
+        long now = android.os.SystemClock.uptimeMillis();
+        long from = seek.display(target.positionMs(), now);
+        long to = seek.advance(target.positionMs(), delta, now, target.durationMs());
+        if (chapters != null && to < from) {
             int i = chapters.indexAt(to);
-            if (to < target.positionMs() && chapters.isSponsor(i)) noAutoSkip.add(i);
+            if (chapters.isSponsor(i)) noAutoSkip.add(i);
         }
         target.seekTo(to);
     }
 
+    /** A seek the viewer asked for: one that goes back into a sponsor chapter is never skipped automatically. */
+    private void userSeek(long to) {
+        long now = android.os.SystemClock.uptimeMillis();
+        long from = seek.display(target.positionMs(), now);
+        if (chapters != null && to < from) {
+            int i = chapters.indexAt(to);
+            if (chapters.isSponsor(i)) noAutoSkip.add(i);
+        }
+        seek.anchor(to, to < from ? -1 : 1, now);
+        target.seekTo(to);
+    }
+
     private void doSkip() {
-        if (skipKind == SKIP_SPONSOR && sponsorAt >= 0 && chapters != null) {
+        int kind = skipKind;
+        if (kind == SKIP_SPONSOR && sponsorAt >= 0 && chapters != null) {
             skipSponsor(sponsorAt, false);
             return;
         }
-        if (extSkip != null && extSkipLabel != null) {
+        if (kind == SKIP_EXT && extSkip != null) {
             extSkip.run();
             extSkipLabel = null;
-        } else if (introEnd > 0) {
-            target.seekTo(introEnd);
+        } else if (kind == SKIP_INTRO && introEnd > introStart) {
+            userSeek(introEnd);
         }
         skipChip.setVisibility(View.GONE);
     }
@@ -636,8 +653,7 @@ public final class PlayerChrome {
     public void show() {
         overlay.setVisibility(View.VISIBLE);
         update();
-        main.removeCallbacks(hide);
-        main.postDelayed(hide, HIDE_MS);
+        hideAt = android.os.SystemClock.uptimeMillis() + HIDE_MS;
         main.removeCallbacks(tick);
         main.post(tick);
         overlay.post(new Runnable() {
@@ -650,7 +666,6 @@ public final class PlayerChrome {
 
     public void hide() {
         overlay.setVisibility(View.GONE);
-        main.removeCallbacks(hide);
         placeCaption();
     }
 
@@ -666,7 +681,7 @@ public final class PlayerChrome {
     }
 
     public void update() {
-        long pos = target.positionMs(), dur = target.durationMs();
+        long pos = shownMs(), dur = target.durationMs();
         if (target.isLive() || dur <= 0) {
             showChapters(false);
             time.setText("LIVE");
@@ -779,6 +794,20 @@ public final class PlayerChrome {
         List<String> labels = new ArrayList<>();
         final List<Runnable> actions = new ArrayList<>();
         target.options(labels, actions);
+        if (!target.isLive()) {
+            final boolean on = autoplayNext(c);
+            labels.add("Autoplay next: " + (on ? "On" : "Off"));
+            actions.add(new Runnable() {
+                @Override
+                public void run() {
+                    boolean next = !autoplayNext(c);
+                    setAutoplayNext(c, next);
+                    // the card follows the switch only while it is already up; a video still playing is not skipped
+                    applyNext(upNext.applyPreference(next));
+                    options();
+                }
+            });
+        }
         if (moreLike != null) {
             labels.add("More like this");
             actions.add(moreLike);
@@ -820,8 +849,7 @@ public final class PlayerChrome {
         int code = ev.getKeyCode();
         boolean down = ev.getAction() == KeyEvent.ACTION_DOWN, up = ev.getAction() == KeyEvent.ACTION_UP;
         if (panel.isShowing()) {
-            main.removeCallbacks(hide);
-            main.postDelayed(hide, HIDE_MS);
+            hideAt = android.os.SystemClock.uptimeMillis() + HIDE_MS;
             if (panel.handleKey(ev)) return true;
             return false; // focus moves among the panel's rows
         }
@@ -840,7 +868,7 @@ public final class PlayerChrome {
                 if (down) {
                     nextFocus = toAuto ? 1 : 0;
                     nextKeyHeld = code;
-                    showNextCard(countdown >= 0 && autoplayNext(c));
+                    showNextCard(upNext.seconds() >= 0 && autoplayNext(c));
                 } else if (up) {
                     nextKeyHeld = -1;
                 }
@@ -848,7 +876,7 @@ public final class PlayerChrome {
             }
             if (code == KeyEvent.KEYCODE_BACK) {
                 if (up) {
-                    nextCancelled = true;
+                    boolean ended = upNext.cancel();
                     nextCard.setVisibility(View.GONE);
                     if (ended) show(); // stopped at the end: the controls stay, BACK again leaves
                 }
@@ -905,10 +933,10 @@ public final class PlayerChrome {
                 }
                 if (down) {
                     if (ev.getRepeatCount() == 0) {
-                        userSeek(clamp(target.positionMs() + dir * 10_000L));
+                        seekBy(dir * 10_000L);
                     } else {
                         // held: scrub a target, applied on release so the stream seeks once
-                        if (scrubTo < 0) scrubTo = target.positionMs();
+                        if (scrubTo < 0) scrubTo = shownMs();
                         scrubTo = clamp(scrubTo + dir * step(ev.getRepeatCount()));
                     }
                     show();
@@ -925,7 +953,7 @@ public final class PlayerChrome {
             case KeyEvent.KEYCODE_MEDIA_STEP_FORWARD: {
                 boolean fwd = code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD || code == KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD
                         || code == KeyEvent.KEYCODE_MEDIA_STEP_FORWARD;
-                if (down && seekable()) userSeek(clamp(target.positionMs() + (fwd ? 1 : -1) * (ev.getRepeatCount() > 6 ? 60_000L : 30_000L)));
+                if (down && seekable()) seekBy((fwd ? 1 : -1) * (ev.getRepeatCount() > 6 ? 60_000L : 30_000L));
                 if (down) show();
                 return true;
             }
@@ -954,8 +982,7 @@ public final class PlayerChrome {
     }
 
     private long clamp(long ms) {
-        long d = target.durationMs();
-        return Math.max(0, d > 0 ? Math.min(d - 1000, ms) : ms);
+        return Seek.clamp(ms, target.durationMs());
     }
 
     public void release() {

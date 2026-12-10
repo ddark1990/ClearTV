@@ -298,10 +298,22 @@ final class Descriptor {
         // the strongest words: added to the first search when it already says the rest, else on their own
         List<String> words = new ArrayList<>(terms.keySet());
         final Scorer s2 = sc;
+        final Map<String, Double> wordScore = new HashMap<>();
+        for (String t : words) {
+            double s = strength(t, s2);
+            if (Double.isNaN(s)) s = Double.NEGATIVE_INFINITY;
+            wordScore.put(t, s);
+        }
         Collections.sort(words, new Comparator<String>() {
             @Override
             public int compare(String a, String b) {
-                return Double.compare(strength(b, s2), strength(a, s2));
+                if (a == b) return 0;
+                if (a == null) return 1;
+                if (b == null) return -1;
+                double as = wordScore.containsKey(a) ? wordScore.get(a) : 0;
+                double bs = wordScore.containsKey(b) ? wordScore.get(b) : 0;
+                int c = Double.compare(bs, as);
+                return c != 0 ? c : a.compareTo(b);
             }
         });
         StringBuilder q = new StringBuilder();
@@ -419,6 +431,20 @@ final class Descriptor {
     }
 
     /**
+     * How much of this descriptor {@code text} hits, from 0 to 1. Used to score one video against the seed,
+     * without the channel-wide IDF the row fit uses.
+     */
+    double matchText(String text) {
+        if (terms.isEmpty() || text == null || text.isEmpty()) return 0;
+        double all = 0, hit = 0;
+        for (Map.Entry<String, Double> e : terms.entrySet()) all += e.getValue();
+        if (all <= 0) return 0;
+        Set<String> have = termsOf(text).keySet();
+        for (Map.Entry<String, Double> e : terms.entrySet()) if (have.contains(e.getKey())) hit += e.getValue();
+        return Math.min(1, hit / all);
+    }
+
+    /**
      * The fit of candidate channels: each video's title (with its search snippet, when it came from a search) and the
      * channel's name matched against this descriptor, IDF over {@code groups}. A channel's fit is mostly its best
      * video's, partly the average of its first few; its tiles are reordered best match first. A channel that is not in
@@ -451,10 +477,23 @@ final class Descriptor {
                     }
                 }
                 List<Item> sorted = new ArrayList<>(g.items);
+                final Map<String, Double> fitSnap = new HashMap<>();
+                for (Item x : sorted) {
+                    if (x == null || x.id == null) continue;
+                    Double v = m.get(x.id);
+                    double s = v == null || Double.isNaN(v) ? Double.NEGATIVE_INFINITY : v;
+                    fitSnap.put(x.id, s);
+                }
                 Collections.sort(sorted, new Comparator<Item>() {
                     @Override
                     public int compare(Item a, Item b) {
-                        return Double.compare(m.get(b.id), m.get(a.id));
+                        if (a == b) return 0;
+                        if (a == null || a.id == null) return 1;
+                        if (b == null || b.id == null) return -1;
+                        double as = fitSnap.containsKey(a.id) ? fitSnap.get(a.id) : Double.NEGATIVE_INFINITY;
+                        double bs = fitSnap.containsKey(b.id) ? fitSnap.get(b.id) : Double.NEGATIVE_INFINITY;
+                        int c = Double.compare(bs, as);
+                        return c != 0 ? c : a.id.compareTo(b.id);
                     }
                 });
                 g.items.clear();

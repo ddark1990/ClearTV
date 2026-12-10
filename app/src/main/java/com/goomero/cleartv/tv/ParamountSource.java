@@ -961,11 +961,13 @@ final class ParamountSource extends Source {
             final String sid = showAndSeason(showOf.id)[0];
             List<Item> first = related(sid);
             sim.add(first, 1.0);
-            List<String> seeds = new ArrayList<>();
+            // seeds rotate through the first dozen shows (the closest one always), so each visit widens differently
+            List<String> candidates = new ArrayList<>();
             for (Item x : first) {
-                if (seeds.size() >= Config.i("paramount.similar.seeds", 3)) break;
-                if (!x.id.equals(sid)) seeds.add(x.id);
+                if (candidates.size() >= 12) break;
+                if (!x.id.equals(sid)) candidates.add(x.id);
             }
+            List<String> seeds = rotate(candidates, Config.i("paramount.similar.seeds", 3), prefs.getInt("similar_visit", 0), true);
             ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, seeds.size()));
             try {
                 List<Future<List<Item>>> fs = new ArrayList<>();
@@ -995,7 +997,7 @@ final class ParamountSource extends Source {
         }
         List<Item> found = new ArrayList<>();
         for (Similar.Group g : sim.ranked()) found.add(g.items.get(0));
-        return similarPage(it, found, name());
+        return similarPage(it, found);
     }
 
     private List<Item> related(String sid) throws IOException {
@@ -1378,7 +1380,7 @@ final class ParamountSource extends Source {
             e.apply();
         } catch (IOException e) {
             Log.w(TAG, "login status: " + e.getMessage());
-            prefs.edit().putBoolean("signed_in", true).apply();
+            // a failed status read does not mean the account is signed in
         }
     }
 

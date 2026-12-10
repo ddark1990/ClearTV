@@ -776,7 +776,12 @@
   ['playing', 'play', 'pause', 'ended', 'emptied', 'waiting'].forEach(function (ev) {
     document.addEventListener(ev, function () { setTimeout(reportMedia, 0); }, true);
   });
-  window.addEventListener('pagehide', function () { try { B.media(frameId, false); } catch (e) {} });
+  window.addEventListener('pagehide', function () {
+    // the next play must be reported again; a hidden document is not still "playing"
+    lastState = false;
+    pausedByApp = [];
+    try { B.media(frameId, false); } catch (e) {}
+  });
   function mainVideo() {
     var vids = document.querySelectorAll('video');
     var best = null, area = 0;
@@ -788,23 +793,51 @@
     return best;
   }
   var pausedByApp = [];
+  // A seek the page has not applied yet. The next fast-forward steps from this, not from a currentTime that is still old.
+  var seekAim = null, seekAt = 0;
+  function aimedTime(v) {
+    var t = v.currentTime || 0;
+    if (seekAim == null) return t;
+    var stale = seekAim >= t ? t + 2.5 < seekAim : t > seekAim + 2.5;
+    if (!stale || Date.now() - seekAt >= 4000) { seekAim = null; return t; }
+    return seekAim;
+  }
+  function aimTo(v, n) {
+    if (isFinite(v.duration) && v.duration > 1) n = Math.min(n, Math.max(0, v.duration - 1));
+    n = Math.max(0, n);
+    seekAim = n;
+    seekAt = Date.now();
+    v.currentTime = n;
+  }
+  function rememberPaused(el) {
+    if (!el || !el.isConnected) return;
+    for (var i = pausedByApp.length - 1; i >= 0; i--) {
+      if (!pausedByApp[i] || !pausedByApp[i].isConnected) pausedByApp.splice(i, 1);
+      else if (pausedByApp[i] === el) return;
+    }
+    pausedByApp.push(el);
+  }
   function mediaCommand(cmd) {
     var v = mainVideo();
     if (cmd === 'pauseAll') {
       // remember what was playing, so returning to the service from home resumes it
       var all = document.querySelectorAll('video,audio');
       for (var i = 0; i < all.length; i++) {
-        try { if (!all[i].paused) { if (pausedByApp.indexOf(all[i]) < 0) pausedByApp.push(all[i]); all[i].pause(); } } catch (e) {}
+        try { if (!all[i].paused) { rememberPaused(all[i]); all[i].pause(); } } catch (e) {}
       }
     } else if (cmd === 'resumeAll') {
-      for (var j = 0; j < pausedByApp.length; j++) {
-        try { if (pausedByApp[j].isConnected) { var p = pausedByApp[j].play(); if (p && p.catch) p.catch(noop); } } catch (e) {}
-      }
+      var list = pausedByApp;
       pausedByApp = [];
+      for (var j = 0; j < list.length; j++) {
+        try {
+          var el = list[j];
+          if (el && el.isConnected && el.paused) { var p = el.play(); if (p && p.catch) p.catch(noop); }
+        } catch (e) {}
+      }
     } else if (v) {
       if (cmd === 'toggle') { if (v.paused) { var pr = v.play(); if (pr && pr.catch) pr.catch(noop); } else v.pause(); }
-      else if (cmd === 'back') v.currentTime = Math.max(0, v.currentTime - 10);
-      else if (cmd === 'fwd') { if (isFinite(v.duration)) v.currentTime = Math.min(v.duration, v.currentTime + 10); }
+      else if (cmd === 'back') aimTo(v, aimedTime(v) - 10);
+      else if (cmd === 'fwd') { if (isFinite(v.duration)) aimTo(v, aimedTime(v) + 10); }
     }
     var frames = document.querySelectorAll('iframe');
     for (var k = 0; k < frames.length; k++) {

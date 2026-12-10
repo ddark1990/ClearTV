@@ -153,6 +153,7 @@ final class AppleHome extends HomeBase {
             int brand = icons.colorFor(s.iconKey);
             if (brand == 0) brand = Ui.ACCENT;
             View tile = appIcon(c, row, s.name, s.id, brand, icons.bitmap(s.iconKey), -1, s.name.substring(0, 1));
+            if (tile instanceof FrameLayout) addAdsMark((FrameLayout) tile, s.id);
             tile.setOnClickListener(new OnClickListener() { public void onClick(View v) { cb.onOpen(s); } });
             menuKeys(tile, new Runnable() { public void run() { cb.onServiceMenu(s); } });
             final View t = tile;
@@ -302,7 +303,8 @@ final class AppleHome extends HomeBase {
         kicker.setText("TOP SHELF");
         title.setText(s.name);
         String n = notices.get(s.id);
-        desc.setText(n != null ? n : s.tagline);
+        String note = AdsNote.of(s.id);
+        desc.setText(n != null ? n : note == null ? s.tagline : s.tagline + "  ·  " + note);
         desc.setTextColor(n != null ? Ui.AMBER : 0xD9FFFFFF);
         if (s != shelfFor || carousel.getChildCount() != mine.size()) fillCarousel(mine, owner);
         shelfFor = s;

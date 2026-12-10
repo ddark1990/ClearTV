@@ -4,6 +4,36 @@ What changed in each ClearTV version, newest first. ClearTV is made by [ddark199
 
 Download builds from [Releases](https://github.com/ddark1990/ClearTV/releases). Found a problem? Open an [issue](https://github.com/ddark1990/ClearTV/issues); for security problems see [SECURITY.md](SECURITY.md).
 
+## 0.1.27 (2026-12-07)
+
+- YouTube Home leads with YouTube's own recommendations again. Each visit moves along to videos you have not already seen, including rows further down the page. The first row stays on screen even when those videos have all been shown before.
+- A video you pass over more than once moves off the front of its row.
+- Watching one video adds a few related titles. It no longer fills Home, or the Recommended row, with that subject.
+- Those rows are still named New for you and Channels for you. More like this stays on the video you opened, and a video with only a few related titles still gets a fuller row about that same subject. A later related list keeps a video that shares the series name.
+- If YouTube cannot play a video, the message includes the error number and says it was saved to a log. YouTube plays in VP9 or H.264 instead of AV1, which was stopping some videos partway through. Settings can turn AV1 back on to compare. Hover previews use the same choice. If YouTube reports that it could not play, ClearTV tries a few different spots in that video, then H.264, and only says so after those tries are used up.
+- YouTube videos no longer stop partway with "YouTube cannot play this video" and then restart from the same spot. ClearTV's YouTube player and its hover previews now identify themselves as the TV's own web view does, instead of as a desktop computer, which YouTube was refusing to keep streaming after about a minute. Videos played for several minutes in a row, from Home tiles and from Continue Watching, without a stop.
+- A video in Continue Watching always shows its real title, channel and thumbnail. A video opened from a link is looked up before it plays, nothing is saved without a title, and entries that had gone blank are filled in again the next time Home opens. Your history is kept.
+
+## 0.1.26 (2026-11-08)
+
+- Fast forward keeps moving ahead when you press it quickly. It no longer jumps back to where the video was a moment ago.
+- Rewind still steps backward, including right after a fast forward.
+- While a video is playing, open Options and choose Autoplay next to turn it on or off. It is the same switch as at the end of a video and in Settings, and it stays off until you turn it on.
+- YouTube Home and More like this keep other long videos about the same game or series, including when the title only names that game. A different movie is not added in their place. The row is still called New for you. The next visit brings further videos from that subject.
+
+## 0.1.25 (2026-11-06)
+
+- Going home from a full-screen video now leaves that full screen, and the pointer, the highlight and taps no longer get stuck or land on a page after you have gone home.
+- The screen stays awake while a video is playing. Skip intro only skips an intro, and Up next keeps "still playing" separate from "the video has ended".
+- YouTube Home and More like this follow videos people actually watch next, in a similar length, and a channel stays easy to find after you watch one of its videos.
+- A row tries again when the next titles fail to load, and More like this says so when the rest cannot be loaded. Tubi and Pluto TV are the last services in every list, and each says on the tile that live ads stay. Prime Video has no ad note. Deleting a theme confirms only the theme you just asked about.
+
+## 0.1.24 (2026-11-01)
+
+- **More like this is now two parts** (YouTube): **More like this video** shows the videos closest to the one you picked (no more than two from any one channel), and **Similar channels** shows other channels about the same thing. The first five similar channels each get their own row with the channel and a few of its newest videos, so you see what each channel is about. Channels you have never been shown, watched or followed are marked **New to you** and come first.
+- **Different results every time**: opening More like this again, or coming back to YouTube Home, now leads with videos and channels you haven't been shown yet. ClearTV remembers what it already put in front of you and what you watched, and pushes those back; after a few days they can come back. Channels you follow move down too, so new ones get a chance.
+- Tubi, Prime Video and Paramount+ More like this also change between visits: they look at a different mix of similar titles each time, push down titles you were already shown, and split films from series (**More like this title**, **Similar shows**). Prime Video now also follows a couple of the similar titles for their own suggestions. Pluto TV is live channels only, so it still has no More like this.
+
 ## 0.1.23 (2026-10-24)
 
 - **More like this goes looking for new channels** (YouTube): the first row now shows one video from each of up to 30 different channels similar to the one you were watching, followed by a row of those channels themselves (OK opens the channel), a short row of a few more from the channel you were watching, and then more videos from the new channels. The first rows appear as soon as they are ready and fill in a moment later. Hidden channels stay out. Tubi and Prime Video now show one tile per title, so a show you are watching no longer fills the list with its own seasons, and Tubi's list reaches further than its own ten titles.

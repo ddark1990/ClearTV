@@ -30,6 +30,7 @@ import android.widget.Toast;
 
 import com.goomero.cleartv.Panel;
 import com.goomero.cleartv.Ui;
+import com.goomero.cleartv.state.BrowseLoad;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -99,8 +100,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
     /** The Continue watching row put on top of the first section, or null when there is none. */
     private volatile Item.Shelf continueRow;
     private final ArrayList<PageState> stack = new ArrayList<>();
-    private boolean loadingMore;
-    private int generation; // bumps on every navigation so late answers for an old page are dropped
+    private final BrowseLoad browse = new BrowseLoad();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -217,7 +217,24 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
         String v = u.getQueryParameter("v");
         if (v == null && "youtu.be".equals(u.getHost()) && u.getPath() != null && u.getPath().length() > 1) v = u.getPath().substring(1);
         if (v == null && url.contains("#/watch?v=")) v = Uri.parse("https://x/?" + url.substring(url.indexOf("#/watch?") + 8)).getQueryParameter("v");
-        if (v != null) play(new Item(Item.VIDEO, v, "", "", "", "", ""));
+        if (v != null) {
+            // a link carries only the id: get the title, channel and thumbnail before the player opens and saves progress
+            final String id = v;
+            io.execute(new Runnable() {
+                @Override
+                public void run() {
+                    Item bare = new Item(Item.VIDEO, id, "", "", "", "", "");
+                    Item full = Library.resolve("youtube", bare);
+                    final Item it = full != null ? full : Library.withThumbOf(bare);
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isFinishing()) play(it);
+                        }
+                    });
+                }
+            });
+        }
     }
 
     // ------------------------------------------------------------------------------------------- UI
@@ -355,7 +372,8 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
         // apple: the title sits low on the backdrop; rail: inside the banner's lower half
         content.setPadding(apple ? Ui.dp(c, Ui.S1) : Ui.dp(c, Ui.S3), Ui.dp(c, apple ? 56 : sidebar ? 92 : 0), 0, 0);
         if (sidebar) content.setPadding(Ui.dp(c, Ui.S3 + Ui.S3), Ui.dp(c, 92), 0, 0);
-        crumb = Ui.oneLine(Ui.kicker(c, source.name(), 11, Ui.SOFT));
+        String ads = com.goomero.cleartv.AdsNote.of(source.id());
+        crumb = Ui.oneLine(Ui.kicker(c, ads == null ? source.name() : source.name() + " · " + ads, 11, Ui.SOFT));
         content.addView(crumb);
         title = Ui.text(c, "", 24, Ui.TEXT);
         title.setTypeface(Ui.display(c));
@@ -520,8 +538,15 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
 
     // --------------------------------------------------------------------------------- navigation
 
+    /** Section name in the header, with the ads line on the services that still have them. */
+    private String crumbLine(String section) {
+        String note = com.goomero.cleartv.AdsNote.of(source.id());
+        return (source.name() + " · " + section + (note == null ? "" : " · " + note)).toUpperCase(Locale.ROOT);
+    }
+
     private void selectNav(int idx) {
         showPhoneCard(false);
+        browse.section();
         final Source.Nav nav = source.navs().get(idx);
         selectedNav = idx;
         stack.clear();
@@ -537,13 +562,12 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
                 if (first) PageCache.put(ServiceActivity.this, source.id(), p);
                 return first ? withContinue(p) : p;
             }
-        }, false);
+        }, false, first ? BrowseLoad.Kind.CACHE : BrowseLoad.Kind.FRESH);
         // the first section opens instantly from the copy saved last time (or preloaded at start); the fresh
-        // rows replace it in place when they arrive
+        // rows replace it in place when they arrive. A failed refresh keeps this copy.
         if (first) {
             Item.Page cached = PageCache.get(this, source.id());
-            if (cached != null && !cached.isEmpty()) {
-                showingCache = true;
+            if (cached != null && !cached.isEmpty() && browse.noteShown(browse.generation())) {
                 show(withContinue(cached), null, 0, 0);
             }
         }
@@ -620,17 +644,18 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
         shelf.setPage(p, fr, fc);
     }
 
-    /** The page on screen is the saved copy; the live one replaces it keeping the focus. */
-    private boolean showingCache;
-
     private interface Loader {
         Item.Page run() throws IOException;
     }
 
     /** Loads a page in the background; {@code push} keeps the current page for BACK. */
-    private void load(final String pageTitle, final Loader loader, final boolean push) {
-        final int gen = ++generation;
-        showingCache = false;
+    private void load(String pageTitle, Loader loader, boolean push) {
+        load(pageTitle, loader, push, BrowseLoad.Kind.FRESH);
+    }
+
+    /** Loads a page. {@code kind} says whether a placeholder (cache or partial rows) is already on screen. */
+    private void load(final String pageTitle, final Loader loader, final boolean push, final BrowseLoad.Kind kind) {
+        final int gen = browse.begin(kind);
         if (push && current != null) {
             PageState ps = new PageState(navTitle, current);
             ps.row = shelf.focusRow();
@@ -639,14 +664,13 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
             searchBox.setVisibility(View.GONE); // an opened page (series, channel) covers the search box
         }
         navTitle = pageTitle;
-        crumb.setText((source.name() + " · " + pageTitle).toUpperCase(Locale.ROOT));
+        crumb.setText(crumbLine(pageTitle));
         showStatus("Loading…");
         shelf.setPage(new Item.Page(), 0, 0);
         boolean keepFocus = actionsRow.hasFocus() || seasonRow.hasFocus();
         showDetail(null, null);
         if (keepFocus) shelf.requestFocus();
         current = null;
-        loadingMore = false;
         io.execute(new Runnable() {
             @Override
             public void run() {
@@ -664,13 +688,15 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
                 main.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (gen != generation || isFinishing()) return;
-                        if (showingCache) {
-                            showingCache = false;
-                            if (page != null) show(page, null, shelf.focusRow(), shelf.focusCol());
+                        if (isFinishing()) return;
+                        BrowseLoad.Arrival arrival = browse.arrive(gen, page != null);
+                        if (arrival == BrowseLoad.Arrival.DROP || arrival == BrowseLoad.Arrival.KEEP) return;
+                        if (arrival == BrowseLoad.Arrival.FAIL) {
+                            showStatus(error != null ? error : "Couldn't load the rest.");
                             return;
                         }
-                        show(page, error, 0, 0);
+                        if (arrival == BrowseLoad.Arrival.REPLACE) show(page, null, shelf.focusRow(), shelf.focusCol());
+                        else show(page, error, 0, 0);
                     }
                 });
             }
@@ -687,6 +713,11 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
 
     private void show(Item.Page page, String error, int row, int col) {
         current = page;
+        if (page != null && page.detail != null) browse.detail();
+        else if (stack.isEmpty()) {
+            if (selectedNav < 0) browse.search();
+            else browse.section();
+        }
         showDetail(page == null ? null : page.detail, page);
         if (page == null) {
             showStatus(error);
@@ -760,10 +791,11 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
 
     private void openSearch() {
         stack.clear();
+        browse.search();
         selectedNav = -1;
         searchBox.setVisibility(View.VISIBLE);
         styleRail();
-        crumb.setText((source.name() + " · Search").toUpperCase(Locale.ROOT));
+        crumb.setText(crumbLine("Search"));
         showPhoneCard(true);
         searchBox.requestFocus();
         InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
@@ -1085,12 +1117,11 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
 
     @Override
     public void onNearEnd() {
-        if (current == null || current.more == null || loadingMore) return;
-        loadingMore = true;
-        final String token = current.more;
+        if (current == null || current.more == null || !browse.startPaging(current.more)) return;
+        final String token = browse.pagingToken();
         final Item.Page target = current;
         current.more = null;
-        final int gen = generation;
+        final int gen = browse.generation();
         io.execute(new Runnable() {
             @Override
             public void run() {
@@ -1099,8 +1130,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            loadingMore = false;
-                            if (gen != generation || more == null || current != target) return;
+                            if (!browse.finishPaging(gen) || more == null || current != target) return;
                             target.more = more.more;
                             dropHidden(more);
                             if (more.moreExtendsGrid && target.grid >= 0 && target.grid == target.shelves.size() - 1) {
@@ -1123,7 +1153,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            loadingMore = false;
+                            if (browse.finishPaging(gen) && current == target) target.more = token;
                         }
                     });
                 }
@@ -1139,24 +1169,28 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
         if (row.more == null || rowsLoading.contains(row)) return;
         rowsLoading.add(row);
         final String token = row.more;
-        final int gen = generation;
+        final int gen = browse.generation();
         io.execute(new Runnable() {
             @Override
             public void run() {
                 Item.Shelf got = null;
+                boolean failed = false;
                 try {
                     got = source.moreRow(token);
                 } catch (IOException e) {
+                    failed = true;
                     Log.w(TAG, "more tiles: " + e.getMessage());
                 }
                 final Item.Shelf more = got;
+                final boolean ioError = failed;
                 main.post(new Runnable() {
                     @Override
                     public void run() {
                         rowsLoading.remove(row);
-                        if (gen != generation) return;
-                        if (more == null) {
-                            row.more = null; // the service gave nothing more (or failed): stop asking
+                        BrowseLoad.Row end = browse.finishRow(gen, ioError, more == null);
+                        if (end == BrowseLoad.Row.DROP || end == BrowseLoad.Row.RETRY) return;
+                        if (end == BrowseLoad.Row.END) {
+                            row.more = null;
                             return;
                         }
                         // skip tiles the row already has (services repeat a few across pages)
@@ -1185,6 +1219,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
             return;
         }
         // partly watched: ask, in ClearTV's own panel
+        menuItem = null;
         panel.show(it.title, new String[]{"Resume from " + Launcher.clock(saved), "Start over"}, new com.goomero.cleartv.Panel.OnPick() {
             @Override
             public void onPick(int which) {
@@ -1217,6 +1252,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
             }
             rows.add("Sign out of " + source.name());
             rows.add("Cancel");
+            menuItem = null;
             panel.show(source.name() + " account", rows.toArray(new String[0]), new Panel.OnPick() {
                 @Override
                 public void onPick(int which) {
@@ -1334,15 +1370,17 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
 
     /** A friendly sign-in error with an optional details line (status and error name only, never the raw answer). */
     private void showSignInError(final Source s, final String detail) {
+        menuItem = null;
         panel.show("Couldn't get a sign-in code from " + s.name() + ". Please try again in a minute.",
                 new String[]{"Try again", "Show details", "Close"}, new Panel.OnPick() {
                     @Override
                     public void onPick(int which) {
                         if (which == 0) startCodeSignIn();
-                        else if (which == 1) panel.show("Details: " + detail, new String[]{"Try again", "Close"}, new Panel.OnPick() {
+                        else if (which == 1) { menuItem = null; panel.show("Details: " + detail, new String[]{"Try again", "Close"}, new Panel.OnPick() {
                             @Override
                             public void onPick(int w) { if (w == 0) startCodeSignIn(); }
                         });
+                        }
                     }
                 });
     }
@@ -1372,7 +1410,10 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
             preview.stop();
             previewBox.setVisibility(View.GONE);
         }
-        if (panel.isShowing() && panel.handleKey(ev)) return true;
+        if (panel.isShowing() && panel.handleKey(ev)) {
+            if (!panel.isShowing()) menuItem = null;
+            return true;
+        }
         int code = ev.getKeyCode();
         if (codeCard != null) {
             if (code == KeyEvent.KEYCODE_BACK && ev.getAction() == KeyEvent.ACTION_UP) closeCodeCard();
@@ -1423,9 +1464,9 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
     private void back() {
         if (!stack.isEmpty()) {
             PageState ps = stack.remove(stack.size() - 1);
-            generation++;
+            browse.invalidate();
             navTitle = ps.title;
-            crumb.setText((source.name() + " · " + ps.title).toUpperCase(Locale.ROOT));
+            crumb.setText(crumbLine(ps.title));
             if (stack.isEmpty() && selectedNav < 0) searchBox.setVisibility(View.VISIBLE); // back to the results
             show(ps.page, null, ps.row, ps.col);
             // back from a title page opened from the first section: what was just watched is on top
@@ -1463,16 +1504,15 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
                         main.post(new Runnable() {
                             @Override
                             public void run() {
-                                if (gen[0] != generation || isFinishing() || current != null || p.isEmpty()) return;
+                                if (!browse.noteShown(gen[0]) || isFinishing() || current != null || p.isEmpty()) return;
                                 show(p, null, 0, 0);
-                                showingCache = true;
                             }
                         });
                     }
                 });
             }
-        }, true);
-        gen[0] = generation;
+        }, true, BrowseLoad.Kind.PARTIAL);
+        gen[0] = browse.generation();
     }
 
     public static void openInService(android.app.Activity a, String service, Item it) {
@@ -1617,6 +1657,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
             return;
         }
         // nothing to take it back with up front: confirm first, as the service's own app does
+        menuItem = null;
         panel.show(hs.hideLabel(it) + ": " + channelName(it) + "?", new String[]{"Confirm", "Go back"}, new Panel.OnPick() {
             @Override
             public void onPick(int which) {
@@ -1674,6 +1715,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
             Toast.makeText(this, msg + ". Settings > Hidden channels shows it again in ClearTV.", Toast.LENGTH_LONG).show();
             return;
         }
+        menuItem = null;
         panel.show(msg, new String[]{"OK", "Undo"}, new Panel.OnPick() {
             @Override
             public void onPick(int which) {
@@ -1799,6 +1841,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
 
     private void showMenu() {
         String acct = source.signedIn() ? "Sign out of " + source.name() : "Sign in to " + source.name();
+        menuItem = null;
         panel.show(source.name(), new String[]{"Reload", acct, "ClearTV home"}, new Panel.OnPick() {
             @Override
             public void onPick(int which) {

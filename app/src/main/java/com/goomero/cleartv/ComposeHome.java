@@ -545,6 +545,24 @@ final class ComposeHome extends HomeBase {
         return v;
     }
 
+    /** Corner note on a service card. The card's size stays the one the theme asked for. */
+    private void stampAds(View root, String serviceId) {
+        FrameLayout plate = focusFrame(root);
+        if (plate != null) addAdsMark(plate, serviceId);
+    }
+
+    private FrameLayout focusFrame(View v) {
+        if (v instanceof FrameLayout && v.isFocusable()) return (FrameLayout) v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                FrameLayout found = focusFrame(g.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
     private View serviceItem(Context c, Node n, final Services.Service s) {
         int brand = icons.colorFor(s.iconKey);
         if (brand == 0) brand = Ui.ACCENT;
@@ -558,6 +576,7 @@ final class ComposeHome extends HomeBase {
             if (!icons.bind(logo, s.iconKey)) logo = null;
             int fill = n.card.fill.equals("card") && !n.itemStyle.equals("icon") ? Ui.CARD_FILL : color(n.card.fill.equals("card") ? "brand" : n.card.fill, brand, brand);
             v = cardView(c, n, s.name, null, fill, logo, n.itemStyle.equals("icon") ? "focused" : n.card.label, false);
+            stampAds(v, s.id);
             label = (TextView) v.getTag(R.id.home_label);
         } else {
             ImageView logo = null;
@@ -1269,7 +1288,8 @@ final class ComposeHome extends HomeBase {
 
     private void showService(Services.Service s) {
         String n = notices.get(s.id);
-        heroText("Service", s.name, n != null ? n : s.tagline, n != null ? Ui.AMBER : 0);
+        String note = AdsNote.of(s.id);
+        heroText("Service", s.name, n != null ? n : note == null ? s.tagline : s.tagline + "  ·  " + note, n != null ? Ui.AMBER : 0);
         for (TextView t : focusServices) t.setText(s.name);
         for (ServiceShelf sh : shelves) sh.show(s.id);
         if (backdrop != null) {

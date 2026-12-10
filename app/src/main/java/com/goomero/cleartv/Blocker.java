@@ -14,6 +14,7 @@ import com.goomero.cleartv.engine.FilterEngine;
 import com.goomero.cleartv.engine.HostContext;
 import com.goomero.cleartv.engine.Redirects;
 import com.goomero.cleartv.engine.Request;
+import com.goomero.cleartv.state.PlayingReports;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -28,7 +29,6 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -53,7 +53,7 @@ public final class Blocker {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicInteger blocked = new AtomicInteger();
     private final Set<String> proceedHosts = Collections.synchronizedSet(new HashSet<String>());
-    private final Map<String, Boolean> playing = new ConcurrentHashMap<>();
+    private final PlayingReports playing = new PlayingReports(64);
     private boolean lastPlaying;
     private boolean countPosted;
 
@@ -143,11 +143,12 @@ public final class Blocker {
         topOrigin = tu.getScheme() != null && tu.getHost() != null ? tu.getScheme() + "://" + tu.getHost() : null;
         siteDisabled = prefs.siteBlockingDisabled(site);
         topFlags = (e != null && ctx != null) ? e.pageFlags(url, ctx) : 0;
-        // a new document: its counter and media state start fresh
-        blocked.set(0);
-        playing.clear();
-        postCount();
-        postMedia();
+        // a new document starts its counter and media state fresh; the same URL does not wipe a subframe
+        if (playing.setDocument(url)) {
+            blocked.set(0);
+            postCount();
+            postMedia();
+        }
     }
 
     public void allowHostOnce(String h) {
@@ -321,7 +322,7 @@ public final class Blocker {
         main.post(new Runnable() {
             @Override
             public void run() {
-                boolean p = playing.containsValue(Boolean.TRUE);
+                boolean p = playing.any();
                 if (p != lastPlaying) {
                     lastPlaying = p;
                     host.onMediaPlayingChanged(p);
@@ -404,9 +405,7 @@ public final class Blocker {
         @JavascriptInterface
         public void media(String frameId, boolean isPlaying) {
             if (frameId == null || frameId.length() > 32) return;
-            if (isPlaying) playing.put(frameId, Boolean.TRUE);
-            else playing.remove(frameId);
-            if (playing.size() > 64) playing.clear();
+            playing.set(frameId, isPlaying);
             postMedia();
         }
     }

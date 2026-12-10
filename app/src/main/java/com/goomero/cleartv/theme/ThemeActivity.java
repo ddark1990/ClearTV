@@ -17,6 +17,8 @@ import android.widget.TextView;
 
 import com.goomero.cleartv.PhoneCard;
 import com.goomero.cleartv.Ui;
+import com.goomero.cleartv.state.ConfirmTimer;
+import com.goomero.cleartv.state.OverlayMode;
 
 /**
  * Settings > Theme: the built-in and saved themes with a live preview of the focused one (OK applies it), the
@@ -28,12 +30,21 @@ public final class ThemeActivity extends Activity {
     private ThemePreview preview;
     private TextView pName, pInfo, status;
     private View overlay;
-    private String confirmDelete;
+    private OverlayMode overlayMode = OverlayMode.NONE;
+    private final ConfirmTimer confirm = new ConfirmTimer();
+    private int confirmTok;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable confirmRun = new Runnable() {
+        @Override
+        public void run() {
+            if (!confirm.fire(confirmTok) || isFinishing()) return;
+            render(focusedKey());
+        }
+    };
     private final Runnable onChange = new Runnable() {
         @Override
         public void run() {
-            if (!isFinishing() && overlay == null) render(focusedKey());
+            if (!isFinishing() && overlayMode == OverlayMode.NONE) render(focusedKey());
         }
     };
 
@@ -75,6 +86,12 @@ public final class ThemeActivity extends Activity {
         super.onResume();
         Themes.addListener(onChange);
         render(focusedKey());
+    }
+
+    @Override
+    protected void onDestroy() {
+        main.removeCallbacks(confirmRun);
+        super.onDestroy();
     }
 
     @Override
@@ -138,11 +155,12 @@ public final class ThemeActivity extends Activity {
         if (!customs.isEmpty()) {
             section("Your themes · hold OK to delete");
             for (final Theme t : customs) {
-                String label = confirmDelete != null && confirmDelete.equals(t.id) ? "Press OK again to delete " + t.name
+                String label = t.id.equals(confirm.armed()) ? "Press OK again to delete " + t.name
                         : t.name + (t.id.equals(activeId) ? "  ·  on" : "");
-                View v = row("t:" + t.id, label, t, confirmDelete != null && confirmDelete.equals(t.id) ? new Action() {
+                View v = row("t:" + t.id, label, t, t.id.equals(confirm.armed()) ? new Action() {
                     public void run() {
-                        confirmDelete = null;
+                        confirm.clear();
+                        main.removeCallbacks(confirmRun);
                         Themes.delete(t.id);
                         status.setText("Deleted " + t.name + ".");
                     }
@@ -205,17 +223,10 @@ public final class ThemeActivity extends Activity {
     }
 
     private void askDelete(String id) {
-        confirmDelete = id;
+        confirmTok = confirm.arm(id);
+        main.removeCallbacks(confirmRun);
+        main.postDelayed(confirmRun, 5000);
         render("t:" + id);
-        main.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (confirmDelete != null) {
-                    confirmDelete = null;
-                    if (!isFinishing()) render(focusedKey());
-                }
-            }
-        }, 5000);
     }
 
     private void section(String s) {
@@ -266,12 +277,12 @@ public final class ThemeActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent ev) {
-        if (overlay != null && overlay.getTag() == null) {
+        if (overlay != null && overlayMode == OverlayMode.DISMISS) {
             int k = ev.getKeyCode();
             if (ev.getAction() == KeyEvent.ACTION_UP && (k == KeyEvent.KEYCODE_BACK || k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER)) closeOverlay();
             return true;
         }
-        if (overlay != null && ev.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+        if (overlay != null && overlayMode == OverlayMode.INPUT && ev.getKeyCode() == KeyEvent.KEYCODE_BACK) {
             if (ev.getAction() == KeyEvent.ACTION_UP) closeOverlay();
             return true;
         }
@@ -281,6 +292,7 @@ public final class ThemeActivity extends Activity {
     private void closeOverlay() {
         ((ViewGroup) overlay.getParent()).removeView(overlay);
         overlay = null;
+        overlayMode = OverlayMode.NONE;
         render(focusedKey());
     }
 
@@ -291,6 +303,7 @@ public final class ThemeActivity extends Activity {
         dim.setFocusable(true);
         root.addView(dim, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         overlay = dim;
+        overlayMode = OverlayMode.DISMISS;
         return dim;
     }
 
@@ -304,7 +317,7 @@ public final class ThemeActivity extends Activity {
     /** A text box for an https link (remote keyboard or the phone keyboard); OK downloads, checks and saves it. */
     private void askLink() {
         FrameLayout d = dim();
-        d.setTag("input");
+        overlayMode = OverlayMode.INPUT;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackground(Ui.card(this, Ui.BAR, Ui.ACCENT));

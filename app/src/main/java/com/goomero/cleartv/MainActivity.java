@@ -38,6 +38,10 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.goomero.cleartv.state.FocusGate;
+import com.goomero.cleartv.state.Pointer;
+import com.goomero.cleartv.state.Shell;
+
 import androidx.webkit.UserAgentMetadata;
 import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
@@ -88,12 +92,17 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
     private View customView;
     private WebChromeClient.CustomViewCallback customCallback;
     private boolean mediaPlaying;
-    private int navMode = Prefs.NAV_FOCUS;
+    /** Last remote mode applied to the pointer and the page script. Keys read {@link Prefs#serviceNav} directly. */
+    private int appliedNav = Prefs.NAV_FOCUS;
+    private final Shell shell = new Shell();
+    private final Pointer pointer = new Pointer();
+    private final FocusGate focusNavGate = new FocusGate();
+    /** When the WebView last lost focus while the pointer was moving, so a layout blip does not drop the keys. */
+    private long focusLostAt;
     private String desktopUa, chromeMajor = "120";
     private boolean docStartScript;
     private String contentScript;
     private long lastBackAt;
-    private long centerDownAt = -1;
     private boolean resumed;
     /** Page to reopen when the renderer was killed while the app was in the background ("" = home). */
     private String restoreAfterRendererLoss;
@@ -386,7 +395,7 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
             webFrame.removeView(view);
             view.destroy();
             if (view == web) web = null;
-            String target = url != null && url.startsWith("http") && !homeVisible() ? url : "";
+            String target = url != null && url.startsWith("http") && shell.restorePage() ? url : "";
             if (!resumed) {
                 // killed to free memory while in the background: start a new renderer only when the user returns
                 restoreAfterRendererLoss = target;
@@ -543,7 +552,7 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
 
         @Override
         public void onShowCustomView(View view, CustomViewCallback callback) {
-            if (customView != null) {
+            if (customView != null || !shell.showFullscreen()) {
                 callback.onCustomViewHidden();
                 return;
             }
@@ -580,6 +589,7 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
     }
 
     private void exitFullscreenView() {
+        shell.exitFullscreen();
         if (customView == null) return;
         fullscreenFrame.removeView(customView);
         fullscreenFrame.setVisibility(View.GONE);
@@ -649,6 +659,8 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
             startActivity(i);
             return;
         }
+        if (shell.mode() == Shell.Mode.FULLSCREEN) exitFullscreenView();
+        focusNavGate.invalidate();
         if (web == null) {
             try {
                 createWebView();
@@ -668,6 +680,7 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
         prefs.setLastService(s.id);
         progress.setBackgroundColor(brandColor(s));
         applyNavMode(prefs.serviceNav(s));
+        shell.showService();
         hideHome();
         if (!resume) {
             String target = url == null ? s.startUrl : s.id.equals("youtube") ? youtubeTvUrl(url) : url;
@@ -687,6 +700,7 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
      */
     private void freshWebView() {
         exitFullscreenView();
+        focusNavGate.invalidate();
         WebView old = web;
         webFrame.removeView(old);
         old.stopLoading();
@@ -753,6 +767,9 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
     }
 
     private void showHome(boolean focus) {
+        if (shell.mode() == Shell.Mode.FULLSCREEN) exitFullscreenView();
+        shell.showHome();
+        focusNavGate.invalidate();
         updateHomeStatus();
         refreshHomeRows();
         home.setVisibility(View.VISIBLE);
@@ -771,7 +788,12 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
     }
 
     private boolean homeVisible() {
-        return home.getVisibility() == View.VISIBLE;
+        return shell.mode() == Shell.Mode.HOME;
+    }
+
+    /** The remote mode saved for the open service. There is no second copy that can drift. */
+    private int navMode() {
+        return current == null ? Prefs.NAV_FOCUS : prefs.serviceNav(current);
     }
 
     private void focusWeb() {
@@ -789,10 +811,10 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
 
     /** The pointer stays hidden until an arrow key is pressed in cursor mode. */
     private void applyNavMode(int m) {
-        if (navMode == Prefs.NAV_FOCUS && m != Prefs.NAV_FOCUS && web != null) {
+        if (appliedNav == Prefs.NAV_FOCUS && m != Prefs.NAV_FOCUS && web != null) {
             web.evaluateJavascript("(function(){var f=window['__ctvNav_" + blocker.token + "'];if(f)f('hide');})()", null);
         }
-        navMode = m;
+        appliedNav = m;
         if (m != Prefs.NAV_CURSOR) {
             stopCursorMotion();
             cursor.setVisibility(View.INVISIBLE);
@@ -901,7 +923,7 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
     public boolean dispatchKeyEvent(KeyEvent ev) {
         int code = ev.getKeyCode();
         // the remote's voice/search key on home: Search all, listening at once
-        if ((code == KeyEvent.KEYCODE_SEARCH || code == KeyEvent.KEYCODE_VOICE_ASSIST) && home != null && home.getVisibility() == View.VISIBLE) {
+        if ((code == KeyEvent.KEYCODE_SEARCH || code == KeyEvent.KEYCODE_VOICE_ASSIST) && home != null && homeVisible()) {
             if (ev.getAction() == KeyEvent.ACTION_UP) {
                 Intent i = new Intent(this, com.goomero.cleartv.tv.ServiceActivity.class);
                 i.putExtra(com.goomero.cleartv.tv.ServiceActivity.EXTRA_SERVICE, "all");
@@ -920,7 +942,7 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
         boolean up = ev.getAction() == KeyEvent.ACTION_UP;
 
         // fullscreen video: BACK leaves fullscreen, media keys control the video
-        if (customView != null) {
+        if (shell.mode() == Shell.Mode.FULLSCREEN) {
             if (code == KeyEvent.KEYCODE_BACK) {
                 if (up) {
                     web.evaluateJavascript("document.exitFullscreen&&document.fullscreenElement&&document.exitFullscreen()", null);
@@ -955,7 +977,7 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
             return true;
         }
         if (code == KeyEvent.KEYCODE_BACK) {
-            if (navMode == Prefs.NAV_KEYS) {
+            if (navMode() == Prefs.NAV_KEYS) {
                 if (up) backInTvApp();
                 return true;
             }
@@ -963,11 +985,11 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
             return true;
         }
         if (handleMediaKey(code, down)) return true;
-        if (navMode == Prefs.NAV_FOCUS && (isArrow(code) || isCenter(code))) {
-            if (down && (ev.getRepeatCount() == 0 || !navPending)) focusNav(code);
+        if (navMode() == Prefs.NAV_FOCUS && (isArrow(code) || isCenter(code))) {
+            if (down && (ev.getRepeatCount() == 0 || !focusNavGate.pending())) focusNav(code);
             return true;
         }
-        if (navMode != Prefs.NAV_CURSOR) {
+        if (navMode() != Prefs.NAV_CURSOR) {
             return super.dispatchKeyEvent(ev);
         }
         if (isArrow(code)) {
@@ -979,12 +1001,11 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
         if (isCenter(code)) {
             if (down && ev.getRepeatCount() == 0) {
                 showCursor();
-                centerDownAt = SystemClock.uptimeMillis();
-                touch(MotionEvent.ACTION_DOWN, centerDownAt);
+                pointer.centerDown(SystemClock.uptimeMillis());
+                touch(MotionEvent.ACTION_DOWN, pointer.centerDownAt());
                 cursor.setPressedState(true);
-            } else if (up && centerDownAt >= 0) {
-                touch(MotionEvent.ACTION_UP, centerDownAt);
-                centerDownAt = -1;
+            } else if (up && pointer.centerUp()) {
+                touch(MotionEvent.ACTION_UP, SystemClock.uptimeMillis());
                 cursor.setPressedState(false);
             }
             return true;
@@ -1013,15 +1034,15 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
             case KeyEvent.KEYCODE_MEDIA_PLAY:
             case KeyEvent.KEYCODE_MEDIA_PAUSE:
-                if (navMode == Prefs.NAV_KEYS && customView == null) return false; // the TV app has its own
+                if (navMode() == Prefs.NAV_KEYS && shell.mode() != Shell.Mode.FULLSCREEN) return false; // the TV app has its own
                 if (down) mediaCommand("toggle");
                 return true;
             case KeyEvent.KEYCODE_MEDIA_REWIND:
-                if (navMode == Prefs.NAV_KEYS && customView == null) return false;
+                if (navMode() == Prefs.NAV_KEYS && shell.mode() != Shell.Mode.FULLSCREEN) return false;
                 if (down) mediaOrScroll("back", -1);
                 return true;
             case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
-                if (navMode == Prefs.NAV_KEYS && customView == null) return false;
+                if (navMode() == Prefs.NAV_KEYS && shell.mode() != Shell.Mode.FULLSCREEN) return false;
                 if (down) mediaOrScroll("fwd", 1);
                 return true;
             default:
@@ -1031,7 +1052,7 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
 
     /** Seek the page's video if there is one, otherwise scroll by most of a screen. */
     private void mediaOrScroll(final String cmd, final int dir) {
-        if (customView != null) {
+        if (shell.mode() == Shell.Mode.FULLSCREEN) {
             mediaCommand(cmd);
             return;
         }
@@ -1039,6 +1060,7 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
                 new ValueCallback<String>() {
                     @Override
                     public void onReceiveValue(String v) {
+                        if (web == null || shell.mode() != Shell.Mode.SERVICE) return;
                         if ("true".equals(v)) mediaCommand(cmd);
                         else web.evaluateJavascript("window.scrollBy(0," + dir + "*Math.round(window.innerHeight*0.8))", null);
                     }
@@ -1061,18 +1083,16 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
 
     // ---------------------------------------------------------------------------- focus navigation
 
-    private boolean navPending;
-
     /** Focus mode: content.js moves its highlight ring; OK comes back as the point to tap (see content.js). */
     private void focusNav(final int code) {
         String cmd = isCenter(code) ? "ok" : code == KeyEvent.KEYCODE_DPAD_UP ? "up"
                 : code == KeyEvent.KEYCODE_DPAD_DOWN ? "down" : code == KeyEvent.KEYCODE_DPAD_LEFT ? "left" : "right";
-        navPending = true;
+        final int gen = focusNavGate.begin();
         web.evaluateJavascript("(function(){var f=window['__ctvNav_" + blocker.token + "'];return f?f('" + cmd + "'):null;})()",
                 new ValueCallback<String>() {
                     @Override
                     public void onReceiveValue(String v) {
-                        navPending = false;
+                        if (!focusNavGate.complete(gen) || web == null || shell.mode() != Shell.Mode.SERVICE) return;
                         onFocusNavResult(code, v == null ? "" : v.replace("\"", ""));
                     }
                 });
@@ -1108,23 +1128,16 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
             @Override
             public void run() {
                 InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                if (imm != null && web != null) imm.showSoftInput(web, InputMethodManager.SHOW_IMPLICIT);
+                if (imm != null && web != null && shell.mode() == Shell.Mode.SERVICE) imm.showSoftInput(web, InputMethodManager.SHOW_IMPLICIT);
             }
         }, 150);
     }
 
     // ---------------------------------------------------------------------------- pointer motion
 
-    private static final int DIR_L = 1, DIR_R = 2, DIR_U = 4, DIR_D = 8;
-    private int heldDirs;           // arrow keys currently held
-    private int revealDirs;         // keys whose press only revealed the pointer
     private long holdStartNs, lastFrameNs;
     private boolean frameQueued;
-    private float edgeDx, edgeDy;   // scroll owed at the edges, flushed at most every SCROLL_INTERVAL
-    private long lastScrollMs, lastJsScrollMs;
-    private boolean jsScrollPending;
     private static final long HOLD_DELAY_NS = 160_000_000L; // a tap moves one step; holding moves continuously
-    private static final long SCROLL_INTERVAL_MS = 40, JS_SCROLL_INTERVAL_MS = 180;
     private final Choreographer.FrameCallback cursorFrame = new Choreographer.FrameCallback() {
         @Override
         public void doFrame(long frameNs) {
@@ -1135,10 +1148,10 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
 
     private static int dirOf(int code) {
         switch (code) {
-            case KeyEvent.KEYCODE_DPAD_LEFT: return DIR_L;
-            case KeyEvent.KEYCODE_DPAD_RIGHT: return DIR_R;
-            case KeyEvent.KEYCODE_DPAD_UP: return DIR_U;
-            default: return DIR_D;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return Pointer.DIR_L;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return Pointer.DIR_R;
+            case KeyEvent.KEYCODE_DPAD_UP: return Pointer.DIR_U;
+            default: return Pointer.DIR_D;
         }
     }
 
@@ -1150,30 +1163,24 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
         int d = dirOf(code);
         boolean wasHidden = cursor.getVisibility() != View.VISIBLE;
         showCursor();
-        if (wasHidden) { // the first press only reveals the pointer
-            revealDirs |= d;
-            return;
-        }
-        if (heldDirs == 0) holdStartNs = System.nanoTime();
-        heldDirs |= d;
+        boolean firstHold = pointer.heldDirs() == 0;
+        if (!pointer.keyDown(d, !wasHidden)) return; // the first press only reveals the pointer
+        if (firstHold) holdStartNs = System.nanoTime();
         // immediate single step, so short taps give precise control
         float st = cursorBaseStep();
-        stepCursor((d == DIR_R ? st : d == DIR_L ? -st : 0), (d == DIR_D ? st : d == DIR_U ? -st : 0));
+        stepCursor((d == Pointer.DIR_R ? st : d == Pointer.DIR_L ? -st : 0), (d == Pointer.DIR_D ? st : d == Pointer.DIR_U ? -st : 0));
         lastFrameNs = 0;
         queueCursorFrame();
     }
 
     private void cursorKeyUp(int code) {
-        int d = dirOf(code);
-        revealDirs &= ~d;
-        heldDirs &= ~d;
-        if (heldDirs == 0) flushEdgeScroll(true);
+        if (pointer.keyUp(dirOf(code))) flushEdgeScroll(true);
     }
 
     private void stopCursorMotion() {
-        heldDirs = 0;
-        revealDirs = 0;
-        edgeDx = edgeDy = 0;
+        pointer.stop();
+        focusLostAt = 0;
+        if (cursor != null) cursor.setPressedState(false);
         if (frameQueued) {
             Choreographer.getInstance().removeFrameCallback(cursorFrame);
             frameQueued = false;
@@ -1188,19 +1195,31 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
 
     /** One vsync: move by speed * frame time while keys are held, accelerating the longer they are held. */
     private void cursorFrame(long frameNs) {
-        if (heldDirs == 0 || web == null || !web.hasWindowFocus()) {
-            heldDirs = 0;
+        if (web == null) {
+            stopCursorMotion();
             return;
         }
+        if (!web.hasWindowFocus()) {
+            if (focusLostAt == 0) focusLostAt = frameNs;
+            if (pointer.keepThroughFocusLoss((frameNs - focusLostAt) / 1_000_000L)) {
+                queueCursorFrame();
+                return;
+            }
+            stopCursorMotion();
+            return;
+        }
+        focusLostAt = 0;
+        if (pointer.heldDirs() == 0) return;
         long held = frameNs - holdStartNs;
+        int dirs = pointer.heldDirs();
         if (held >= HOLD_DELAY_NS) {
             long dtNs = lastFrameNs == 0 ? 16_666_667L : Math.min(frameNs - lastFrameNs, 50_000_000L);
             float secs = (held - HOLD_DELAY_NS) / 1e9f;
             // ~18 steps/s at first, up to 5x after about 1.6 s
             float speed = cursorBaseStep() * 18f * Math.min(5f, 1f + secs * 2.5f);
             float dist = speed * dtNs / 1e9f;
-            float dx = ((heldDirs & DIR_R) != 0 ? dist : 0) - ((heldDirs & DIR_L) != 0 ? dist : 0);
-            float dy = ((heldDirs & DIR_D) != 0 ? dist : 0) - ((heldDirs & DIR_U) != 0 ? dist : 0);
+            float dx = ((dirs & Pointer.DIR_R) != 0 ? dist : 0) - ((dirs & Pointer.DIR_L) != 0 ? dist : 0);
+            float dy = ((dirs & Pointer.DIR_D) != 0 ? dist : 0) - ((dirs & Pointer.DIR_U) != 0 ? dist : 0);
             stepCursor(dx, dy);
             lastFrameNs = frameNs;
         }
@@ -1212,11 +1231,10 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
     private void stepCursor(float dx, float dy) {
         float[] rest = cursor.moveBy(dx, dy);
         if (rest[0] != 0 || rest[1] != 0) {
-            edgeDx += rest[0] * 2;
-            edgeDy += rest[1] * 2;
+            pointer.addEdge(rest[0] * 2, rest[1] * 2);
             flushEdgeScroll(false);
         }
-        if (centerDownAt >= 0) touch(MotionEvent.ACTION_MOVE, centerDownAt); // drag while OK is held
+        if (pointer.centerDownAt() >= 0) touch(MotionEvent.ACTION_MOVE, pointer.centerDownAt()); // drag while OK is held
     }
 
     /**
@@ -1226,24 +1244,23 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
      */
     private void flushEdgeScroll(boolean force) {
         long now = SystemClock.uptimeMillis();
-        if (!force && now - lastScrollMs < SCROLL_INTERVAL_MS) return;
-        int dx = Math.round(edgeDx), dy = Math.round(edgeDy);
-        edgeDx = edgeDy = 0;
-        if ((dx == 0 && dy == 0) || web == null) return;
-        lastScrollMs = now;
+        pointer.expireScroll(now);
+        if (pointer.jsBusy() || web == null) return; // debt stays until the script returns or times out
+        int dx = pointer.debtX(), dy = pointer.debtY();
+        if (dx == 0 && dy == 0) return;
         boolean canX = dx != 0 && web.canScrollHorizontally(dx), canY = dy != 0 && web.canScrollVertically(dy);
         if (canX || canY) {
+            if (!pointer.takeNative(now, force)) return;
             web.scrollBy(canX ? dx : 0, canY ? dy : 0);
             return;
         }
-        if (jsScrollPending || now - lastJsScrollMs < JS_SCROLL_INTERVAL_MS) return;
-        lastJsScrollMs = now;
-        jsScrollPending = true;
-        scrollAtCursor(dx, dy);
+        final int gen = pointer.takeJs(now);
+        if (gen == 0) return;
+        scrollAtCursor(dx, dy, gen);
     }
 
     /** Scroll the scrollable element under the pointer, or the page. */
-    private void scrollAtCursor(final float dxPx, final float dyPx) {
+    private void scrollAtCursor(final float dxPx, final float dyPx, final int gen) {
         String js = "(function(X,Y,DX,DY,W){var r=window.innerWidth/W;X*=r;Y*=r;DX*=r;DY*=r;"
                 + "var el=document.elementFromPoint(X,Y);"
                 + "while(el&&el!==document.body&&el!==document.documentElement){var s=getComputedStyle(el);"
@@ -1256,7 +1273,8 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
         web.evaluateJavascript(js, new ValueCallback<String>() {
             @Override
             public void onReceiveValue(String v) {
-                jsScrollPending = false;
+                if (!pointer.finishJs(gen) || web == null || shell.mode() != Shell.Mode.SERVICE) return;
+                if (pointer.hasDebt()) flushEdgeScroll(false);
             }
         });
     }
@@ -1305,12 +1323,14 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
         }
         super.onResume();
         resumed = true;
+        if (shell.mode() != Shell.Mode.HOME) applyNavMode(navMode());
         if (restoreAfterRendererLoss != null) {
             String url = restoreAfterRendererLoss;
             restoreAfterRendererLoss = null;
             restoreWebView(url);
         }
         if (homeVisible()) showHome(home.findFocus() == null);
+        repairLibraryAsync();
         if (web == null) return;
         web.onResume();
         web.resumeTimers();
@@ -1318,9 +1338,34 @@ public final class MainActivity extends Activity implements Blocker.Host, Filter
         web.getSettings().setTextZoom(prefs.textZoom());
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean repairing = new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** Saved videos that lost their title or thumbnail (opened from a link) get them back; Home redraws when done. */
+    private void repairLibraryAsync() {
+        if (!repairing.compareAndSet(false, true)) return;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean changed = false;
+                try {
+                    changed = com.goomero.cleartv.tv.Library.repair(getApplicationContext());
+                } finally {
+                    repairing.set(false);
+                }
+                if (changed) runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isFinishing() && homeVisible()) refreshHomeRows();
+                    }
+                });
+            }
+        }, "library-repair").start();
+    }
+
     @Override
     protected void onPause() {
         resumed = false;
+        focusNavGate.invalidate();
         stopCursorMotion();
         if (web != null) {
             mediaCommand("pauseAll");

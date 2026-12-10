@@ -28,6 +28,8 @@ import android.widget.Toast;
 import com.goomero.cleartv.App;
 import com.goomero.cleartv.Blocker;
 import com.goomero.cleartv.Ui;
+import com.goomero.cleartv.state.Seek;
+import com.goomero.cleartv.state.WebPlay;
 
 import java.util.Locale;
 
@@ -57,9 +59,24 @@ public final class WebActivity extends Activity {
     private PlayerChrome chrome;
     private View cover;
     private String serviceId = "";
+    private String videoTitle = "";
     private int quality;
+    private boolean bufferingOn, userPaused, sawFrame, stallLogged, avoidAv1, preferH264;
+    private long stallSince;
+    private int lastPs = Integer.MIN_VALUE;
+    private double stallAt = -1;
+    private int stallSame;
+    private String playCodec = "";
+    /** Attempts for this video. Cleared only when the player is left. Capped at 4 inside 2 minutes. */
+    private final java.util.ArrayDeque<Long> recoveryTimes = new java.util.ArrayDeque<>();
+    private long lastRecoveryUptime;
+    private double recoveryFrom = -1;
+    private double lastFailPos = -1;
+    private boolean recoveryQueued, recoveryFailed, h264Video, recoveryOkLogged;
+    private static final int RECOVERY_CAP = 3;
+    private final java.util.ArrayDeque<String> playEvents = new java.util.ArrayDeque<>();
     private long pressedAt;
-    private boolean firstFrame;
+    private final WebPlay playback = new WebPlay();
     private String playingDims = "";
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private volatile double stT, stD;
@@ -67,8 +84,12 @@ public final class WebActivity extends Activity {
     private volatile boolean stPlaying;
     /** Uptime of the last position report, to time captions between the 1 s polls. */
     private volatile long stAt;
+    /** Last seek asked of the page, so a poll that is still at the old time cannot overwrite it. -1 when none. */
+    private long lastSeekMs = -1;
+    private int lastSeekDir = 1;
+    private long lastSeekAt;
     private WebCaptions captions;
-    private int endTicks;
+    private Runnable stuck20, stuck45;
 
     /**
      * A service's web player. {@code title} is the service name; {@code pressedAt} is the uptime when Play was
@@ -97,6 +118,8 @@ public final class WebActivity extends Activity {
         domains = in.getStringArrayExtra(EXTRA_DOMAINS);
         if (domains == null) domains = new String[0];
         App app = (App) getApplication();
+        avoidAv1 = app.prefs().avoidAv1();
+        preferH264 = app.prefs().preferH264();
         blocker = new Blocker(app.filters(), app.prefs(), new Blocker.Host() {
             @Override public void onBlockedCountChanged(int count) {}
             @Override public void onMediaPlayingChanged(boolean playing) {}
@@ -126,10 +149,16 @@ public final class WebActivity extends Activity {
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("Chrome/(\\d+)").matcher(def);
         String chrome = m.find() ? m.group(1) : "120";
         boolean tv = in.getBooleanExtra(EXTRA_TV_UA, false);
-        s.setUserAgentString(tv ? Http.TV_UA
-                : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + chrome + ".0.0.0 Safari/537.36");
-        // client hints must agree with the agent string instead of announcing "Android WebView"
-        applyUaMetadata(s, !tv, chrome);
+        if (youTubeId(url(in)) != null) {
+            // YouTube's embed: the WebView's own agent and client hints. A desktop agent on an Android WebView
+            // does not match what the page can see, and YouTube's playback check then stops the stream (error 5).
+            Log.i(TAG, "embed agent: " + def);
+        } else {
+            s.setUserAgentString(tv ? Http.TV_UA
+                    : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + chrome + ".0.0.0 Safari/537.36");
+            // client hints must agree with the agent string instead of announcing "Android WebView"
+            applyUaMetadata(s, !tv, chrome);
+        }
         // pages as the services made them (the app's dark theme would otherwise let WebView darken them)
         if (androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.ALGORITHMIC_DARKENING)) {
             androidx.webkit.WebSettingsCompat.setAlgorithmicDarkeningAllowed(s, false);
@@ -141,6 +170,9 @@ public final class WebActivity extends Activity {
         contentScript = loadContentScript();
         docStartScript = androidx.webkit.WebViewFeature.isFeatureSupported(androidx.webkit.WebViewFeature.DOCUMENT_START_SCRIPT);
         if (docStartScript) {
+            java.util.Set<String> ytEarly = new java.util.HashSet<>(java.util.Arrays.asList(
+                    "https://www.youtube.com", "https://www.youtube-nocookie.com"));
+            androidx.webkit.WebViewCompat.addDocumentStartJavaScript(web, ytAv1Script(avoidAv1, preferH264), ytEarly);
             androidx.webkit.WebViewCompat.addDocumentStartJavaScript(web, contentScript, java.util.Collections.singleton("*"));
             // on-demand ad guard in the players' own frames (YouTube embed, primevideo.com, paramountplus.com)
             java.util.Set<String> players = new java.util.HashSet<>(java.util.Arrays.asList("https://www.youtube.com",
@@ -180,7 +212,8 @@ public final class WebActivity extends Activity {
 
         int accent = in.getIntExtra(EXTRA_ACCENT, Ui.ACCENT);
         String title = in.getStringExtra(EXTRA_TITLE);
-        buildPlayerChrome(accent, title, in.getStringExtra(EXTRA_VIDEO_TITLE), in.getStringExtra(EXTRA_VIDEO_SUB));
+        videoTitle = in.getStringExtra(EXTRA_VIDEO_TITLE) == null ? "" : in.getStringExtra(EXTRA_VIDEO_TITLE);
+        buildPlayerChrome(accent, title, videoTitle, in.getStringExtra(EXTRA_VIDEO_SUB));
         setContentView(root);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         String url = in.getStringExtra(EXTRA_URL);
@@ -190,7 +223,7 @@ public final class WebActivity extends Activity {
             // like any page. YouTube requires embedders to identify themselves by referrer; ours is the app id.
             // filter as if on youtube.com: annoyance lists block the embed API on third-party pages
             blocker.onMainFrameNavigation("https://www.youtube.com/");
-            web.loadDataWithBaseURL(EMBED_BASE, embedPage(ytId, Quality.maxHeight(this, quality)), "text/html", "UTF-8", null);
+            web.loadDataWithBaseURL(EMBED_BASE, embedPage(ytId, Quality.maxHeight(this, quality), 0, preferH264), "text/html", "UTF-8", null);
         } else {
             blocker.onMainFrameNavigation(url);
             if ("paramount".equals(serviceId)) ParamountSource.syncWebSession(this);
@@ -285,6 +318,41 @@ public final class WebActivity extends Activity {
      * then, 3 s after the picture appears, asks for the best quality at or under the limit (hd1080 on a 1080p
      * TV) and reports what plays. The limit can change later through postMessage from our page.
      */
+    /**
+     * Runs in YouTube's own frame before its player. AV1 ({@code av01}) is reported unsupported when
+     * {@code noAv1} is set. VP9 ({@code vp9} / {@code vp09}) is reported unsupported when {@code h264} is set,
+     * or later when this frame is told {@code ctvH264}. VP9 and H.264 stay available until then. The last video
+     * source-buffer type, or the player's own stats, is reported for the playback log.
+     */
+    static String ytAv1Script(boolean noAv1, boolean h264) {
+        return "(function(){if(window.__ctvAv)return;window.__ctvAv=1;window.__ctvNoAv1=" + noAv1 + ";window.__ctvH264=" + h264 + ";"
+                + "if(/[?&]ctv_h264=1/.test(location.search))window.__ctvH264=true;"
+                + "addEventListener('message',function(e){if(e.data&&e.data.ctvH264)window.__ctvH264=true;});"
+                + "function bad(t){var s=String(t||'');if(window.__ctvNoAv1&&/av01/i.test(s))return true;"
+                + "if(window.__ctvH264&&/vp0?9/i.test(s))return true;return false;}"
+                + "function send(c){if(!c||c===window.__ctvSent)return;window.__ctvSent=c;console.log('ctv-yt-codec '+c);}"
+                + "send('block '+(window.__ctvNoAv1?1:0));"
+                + "try{var iso=window.MediaSource&&MediaSource.isTypeSupported;if(iso)MediaSource.isTypeSupported=function(t){"
+                + "if(bad(t))return false;return iso.apply(this,arguments);};}catch(e){}"
+                + "try{var can=HTMLMediaElement.prototype.canPlayType;HTMLMediaElement.prototype.canPlayType=function(t){"
+                + "if(bad(t))return '';return can.apply(this,arguments);};}catch(e){}"
+                + "try{var mc=navigator.mediaCapabilities;if(mc&&mc.decodingInfo){var dec=mc.decodingInfo.bind(mc);"
+                + "mc.decodingInfo=function(cfg){try{var v=cfg&&cfg.video&&cfg.video.contentType;if(bad(v))"
+                + "return Promise.resolve({supported:false,smooth:false,powerEfficient:false});}catch(e){}"
+                + "return dec(cfg);};}}catch(e){}"
+                + "function watch(C){if(!C||!C.prototype||!C.prototype.addSourceBuffer||C.prototype.__ctvAdd)return;"
+                + "var add=C.prototype.addSourceBuffer;C.prototype.addSourceBuffer=function(m){"
+                + "try{if(m&&/video\\/|av01|vp09|vp9|avc1/i.test(String(m))){window.__ctvMime=String(m);send(window.__ctvMime);}}catch(e){}"
+                + "return add.apply(this,arguments);};C.prototype.__ctvAdd=1;}"
+                + "try{watch(window.MediaSource);watch(window.ManagedMediaSource);}catch(e){}"
+                + "setInterval(function(){var c=window.__ctvMime||'',p=document.getElementById('movie_player');"
+                + "try{if(p&&p.getStatsForNerds){var n=p.getStatsForNerds();"
+                + "if(n&&typeof n==='object'&&(n.codecs||n.videoCodec))c=String(n.codecs||n.videoCodec);"
+                + "else if(typeof n==='string'){var m=n.match(/av01[^\\s,\\\"]*|vp09[^\\s,\\\"]*|avc1[^\\s,\\\"]*/i);if(m)c=m[0];}}"
+                + "if(!c&&p&&p.getVideoData){var d=p.getVideoData();if(d&&d.video_quality)c=String(d.video_quality);}}catch(e){}"
+                + "send(c);},1000);})();";
+    }
+
     private static String ytQualityScript(int maxH, boolean auto) {
         return "(function(){if(window.top===window||window.__ctvQ)return;window.__ctvQ=1;var want=" + maxH + ",go=false,auto=" + auto + ";"
                 + "var H={hd2160:2160,hd1440:1440,hd1080:1080,hd720:720,large:480,medium:360,small:240,tiny:144};"
@@ -379,6 +447,7 @@ public final class WebActivity extends Activity {
             // player drops the stuck request and loads that spot again)
             + "else if(cmd==='kick'){var s=v.seekable;if(!isFinite(v.duration)&&s&&s.length){v.currentTime=Math.max(s.start(s.length-1),s.end(s.length-1)-3);}"
             + "else{v.currentTime=v.currentTime+0.05;}var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}"
+            + "else if(cmd==='back'){v.currentTime=Math.max(0,(v.currentTime||0)-2);var pb=v.play();if(pb&&pb.catch)pb.catch(function(){});}"
             + "else if(cmd==='skip'){var b=document.querySelector('.atvwebplayersdk-skipelement-button,[class*=skipelement] button');if(b)b.click();}}};})();";
 
     /** Shared stall watchdog: the page's video clock standing still while it should play gets a kick (see VIDEO_JS). */
@@ -386,7 +455,7 @@ public final class WebActivity extends Activity {
         @Override
         public boolean wantsToPlay() {
             // playing per the page, and not sitting on the last frame of an on-demand title
-            return firstFrame && stPlaying && !isFinishing() && !(stD > 0 && stT >= stD - 3);
+            return !playback.coverUp() && stPlaying && !isFinishing() && !(stD > 0 && stT >= stD - 3);
         }
 
         @Override
@@ -396,12 +465,32 @@ public final class WebActivity extends Activity {
 
         @Override
         public void recover(int attempt) {
+            if (recoveryFailed) return;
+            // a seek that has not landed yet: reload at that target, not at the page's old clock
+            if (lastSeekMs >= 0 && android.os.SystemClock.uptimeMillis() - lastSeekAt < Seek.SETTLE_MS * 2) {
+                playerCommand("seek", (lastSeekMs + (lastSeekDir < 0 ? -50 : 50)) / 1000.0);
+                playerCommand("play", 0);
+                return;
+            }
+            boolean again = stallAt >= 0 && Math.abs(stT - stallAt) < 1;
+            stallAt = stT;
+            stallSame = again ? stallSame + 1 : 1;
+            if (stallSame >= 2) {
+                if (ytId != null) {
+                    queueRecovery();
+                    return;
+                }
+                js(VIDEO_JS + "__ctv.c('back',0)");
+                return;
+            }
             if (ytId != null) js("typeof P!=='undefined'&&P&&P.seekTo&&(P.seekTo(P.getCurrentTime()+0.05,true),P.playVideo())");
             else js(VIDEO_JS + "__ctv.c('kick',0)");
         }
 
         @Override
         public void giveUp() {
+            if (recoveryFailed) return;
+            savePlayback("stall");
             android.widget.Toast.makeText(WebActivity.this, "The video stopped loading. Press BACK and play it again.",
                     android.widget.Toast.LENGTH_LONG).show();
         }
@@ -447,28 +536,38 @@ public final class WebActivity extends Activity {
             String json = new org.json.JSONTokener(v).nextValue().toString();
             if (json.isEmpty()) return;
             org.json.JSONObject o = new org.json.JSONObject(json);
-            boolean was = stPlaying;
-            stT = o.optDouble("t", 0);
             stAt = android.os.SystemClock.uptimeMillis();
-            stD = o.optDouble("d", 0);
-            stPlaying = o.optBoolean("p", false);
-            // backstop for the cover: the page's video is playing and its clock is moving, whatever the element's
-            // size (a 4:3 or vertical video is pillarboxed and never filled 85% of the width, so the cover stayed
-            // up over the playing video with only the sound coming through)
-            if (!firstFrame && stPlaying && stT >= 0.5) {
+            double reported = o.optDouble("t", 0);
+            if (lastSeekMs >= 0) {
+                double aim = lastSeekMs / 1000.0;
+                boolean behind = lastSeekDir < 0 ? reported > aim + 2.5 : reported + 2.5 < aim;
+                if (!behind || stAt - lastSeekAt >= com.goomero.cleartv.state.Seek.SETTLE_MS) lastSeekMs = -1;
+                else reported = aim;
+            }
+            WebPlay.Event ev = playback.clock(reported, o.optDouble("d", 0), o.optBoolean("p", false));
+            stT = playback.time();
+            stD = playback.duration();
+            stPlaying = playback.playing();
+            if (ytId != null && !recoveryOkLogged && recoveryFrom >= 0 && stT >= recoveryFrom + 10) {
+                recoveryOkLogged = true;
+                saveReload(recoveryTimes.size(), "ok", "", lastFailPos >= 0 ? lastFailPos : stT, recoveryFrom);
+            }
+            if (ev == WebPlay.Event.STARTED) {
                 Log.i(TAG, "cover lifted by the player clock (t=" + stT + ")");
                 onFirstFrame(playingDims.isEmpty() ? "?" : playingDims);
-            }
-            // Prime Video holds the last frame without an "ended" event (its own end screen is hidden)
-            if (ytId == null && firstFrame && stD > 0 && stT >= stD - 2.5) {
-                if (++endTicks == 4 && chrome != null) chrome.onEnded();
-            } else {
-                endTicks = 0;
+            } else if (ev == WebPlay.Event.ENDED && ytId == null && chrome != null) {
+                chrome.onEnded();
             }
             String skip = o.optString("s", "");
             if (chrome != null) chrome.setExternalSkip(skip.isEmpty() ? null : skip, skip.isEmpty() ? null : skipAction);
-            if (was != stPlaying && chrome != null && firstFrame) chrome.onPlayingChanged();
-            else if (chrome != null && chrome.isShowing()) chrome.update();
+            if (ev == WebPlay.Event.PLAY_CHANGED && chrome != null) chrome.onPlayingChanged();
+            else if (ev != WebPlay.Event.STARTED && chrome != null && chrome.isShowing()) chrome.update();
+            int ps = o.has("ps") ? o.optInt("ps") : Integer.MIN_VALUE;
+            if (ps != Integer.MIN_VALUE && ps != lastPs) {
+                lastPs = ps;
+                notePlay("state " + ps);
+            }
+            noteStall(ps == Integer.MIN_VALUE ? lastPs : ps);
         } catch (org.json.JSONException | ClassCastException e) {
             // not ready yet
         }
@@ -484,8 +583,8 @@ public final class WebActivity extends Activity {
 
     private void buildPlayerChrome(int accent, String service, String videoTitle, String videoSub) {
         chrome = new PlayerChrome(this, root, accent, new PlayerChrome.Target() {
-            @Override public boolean isLive() {
-                return firstFrame && stD <= 0;
+            @Override             public boolean isLive() {
+                return playback.isLive();
             }
             @Override public long positionMs() {
                 return (long) (stT * 1000);
@@ -496,14 +595,22 @@ public final class WebActivity extends Activity {
             @Override public boolean isPlaying() {
                 return stPlaying;
             }
-            @Override public void setPlaying(boolean play) {
-                stPlaying = play;
+            @Override             public void setPlaying(boolean play) {
+                userPaused = !play;
+                notePlay(play ? "user play" : "user pause");
+                playback.desired(play);
+                stPlaying = playback.playing();
                 playerCommand(play ? "play" : "pause", 0);
                 chrome.onPlayingChanged();
+                noteStall(lastPs);
             }
             @Override public void seekTo(long ms) {
+                long now = android.os.SystemClock.uptimeMillis();
+                lastSeekDir = ms + 50 >= (long) (stT * 1000) ? 1 : -1;
+                lastSeekMs = ms;
+                lastSeekAt = now;
                 stT = ms / 1000.0;
-                stAt = android.os.SystemClock.uptimeMillis();
+                stAt = now;
                 playerCommand("seek", ms / 1000.0);
             }
             @Override public void options(java.util.List<String> labels, java.util.List<Runnable> actions) {
@@ -568,22 +675,24 @@ public final class WebActivity extends Activity {
         cover = c;
         root.addView(cover, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         // the page never got to a full-window video: show what it says rather than a spinner forever
-        ui.postDelayed(new Runnable() {
+        stuck20 = new Runnable() {
             @Override
             public void run() {
-                if (!firstFrame) logStuck(20);
+                if (playback.coverUp()) logStuck(20);
             }
-        }, 20_000);
-        ui.postDelayed(new Runnable() {
+        };
+        stuck45 = new Runnable() {
             @Override
             public void run() {
-                if (!firstFrame && cover != null) {
+                if (playback.coverUp() && cover != null) {
                     logStuck(45);
                     removeCover();
                     toast(WebActivity.this, "Playback didn't start. The page may need sign-in or a subscription for this title.");
                 }
             }
-        }, 45_000);
+        };
+        ui.postDelayed(stuck20, 20_000);
+        ui.postDelayed(stuck45, 45_000);
         ui.postDelayed(poll, 1000);
     }
 
@@ -591,7 +700,12 @@ public final class WebActivity extends Activity {
 
     /** ClearTV's own buffering spinner over the page's video (the page's spinner is hidden). */
     private void setBuffering(boolean on) {
-        if (!firstFrame) return;
+        if (on != bufferingOn) {
+            bufferingOn = on;
+            notePlay(on ? "buffer on" : "buffer off");
+            noteStall(lastPs);
+        }
+        if (playback.coverUp()) return;
         if (buffering == null) {
             buffering = new android.widget.ProgressBar(this);
             buffering.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(getIntent().getIntExtra(EXTRA_ACCENT, Ui.ACCENT)));
@@ -638,9 +752,13 @@ public final class WebActivity extends Activity {
     }
 
     private void onFirstFrame(String dims) {
-        if (firstFrame) return;
-        firstFrame = true;
+        ui.removeCallbacks(stuck20);
+        ui.removeCallbacks(stuck45);
+        stuck20 = null;
+        stuck45 = null;
         stPlaying = true;
+        sawFrame = true;
+        notePlay("first frame");
         long ms = android.os.SystemClock.uptimeMillis() - pressedAt;
         Log.i(TAG, "first frame " + ms + " ms after Play (" + serviceId + ", video " + dims + ")");
         StartTrace.end(dims);
@@ -656,6 +774,7 @@ public final class WebActivity extends Activity {
 
     private void onQuality(String q) {
         playingDims = q;
+        notePlay("quality " + q);
         Log.i("CTV.Quality", serviceId + " playing " + q + " (choice " + Quality.shortLabel(quality) + ", limit "
                 + Quality.maxHeight(this, quality) + "p)");
         if (chrome != null) chrome.setQuality(Quality.overlayLine(quality, q));
@@ -728,14 +847,15 @@ public final class WebActivity extends Activity {
         return id != null && id.matches("[A-Za-z0-9_-]{6,20}") ? id : null;
     }
 
-    private static String embedPage(String id, int frameH) {
+    private static String embedPage(String id, int frameH, int startSec, boolean h264) {
         return "<!doctype html><html><head><meta name=\"referrer\" content=\"strict-origin-when-cross-origin\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
                 + "<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}#p{position:fixed;left:0;top:0;width:100%;height:100%;border:0;transform-origin:0 0}</style>"
                 // the player frame starts loading at once; the IFrame API (for the remote) attaches to it when it
                 // arrives, instead of the page waiting for the API before it even creates the frame
                 + "</head><body><iframe id=\"p\" allow=\"autoplay; encrypted-media\" referrerpolicy=\"strict-origin-when-cross-origin\" src=\"https://www.youtube.com/embed/" + id
-                + "?autoplay=1&controls=0&disablekb=1&rel=0&fs=0&playsinline=1&iv_load_policy=3&cc_load_policy=0&modestbranding=1&enablejsapi=1&origin="
+                + "?autoplay=1&start=" + Math.max(0, startSec) + (h264 ? "&ctv_h264=1" : "")
+                + "&controls=0&disablekb=1&rel=0&fs=0&playsinline=1&iv_load_policy=3&cc_load_policy=0&modestbranding=1&enablejsapi=1&origin="
                 + Uri.encode(EMBED_BASE.substring(0, EMBED_BASE.length() - 1)) + "\"></iframe><script>"
                 // YouTube caps the rendition at the frame's size: lay the frame out at the wanted resolution in CSS
                 // pixels (at least the screen) and scale it to fit, so a 1080p choice is not capped at 720p
@@ -743,13 +863,20 @@ public final class WebActivity extends Activity {
                 + "if(h<=H){f.style.width='100%';f.style.height='100%';f.style.transform='';return;}"
                 + "f.style.width=w+'px';f.style.height=h+'px';f.style.transform='scale('+Math.min(W/w,H/h)+')';}"
                 + "ctvSize(" + frameH + ");addEventListener('resize',function(){ctvSize(" + frameH + ");});"
-                + "var P=null;function onYouTubeIframeAPIReady(){P=new YT.Player('p',{"
-                + "events:{onReady:function(e){e.target.playVideo();},onError:function(e){console.log('" + YT_ERROR + "'+e.data);}}});}"
+                + "var P=null;function onYouTubeIframeAPIReady(){P=new YT.Player('p',{events:{"
+                + "onReady:function(e){e.target.playVideo();},"
+                + "onStateChange:function(e){console.log('ctv-yt-state '+e.data);},"
+                + "onError:function(e){console.log('" + YT_ERROR + "'+e.data);}}});}"
+                + "var aim=null,aimAt=0;function ctvAt(){var t=P.getCurrentTime()||0;if(aim==null)return t;"
+                + "var stale=aim>=t?t+2.5<aim:t>aim+2.5;if(!stale||Date.now()-aimAt>=4000){aim=null;return t;}return aim;}"
                 + "function ctv(c){if(!P||!P.getPlayerState)return;if(c==='toggle'){P.getPlayerState()===1?P.pauseVideo():P.playVideo();}"
                 + "else if(c==='play'){P.playVideo();}else if(c==='pause'){P.pauseVideo();}"
-                + "else{P.seekTo(Math.max(0,P.getCurrentTime()+c),true);}}"
+                + "else if(typeof c==='number'){var n=Math.max(0,ctvAt()+c),d=P.getDuration()||0;if(d>1)n=Math.min(n,d-1);"
+                + "aim=n;aimAt=Date.now();P.seekTo(n,true);}}"
+                + "function ctvReload(sec){if(!P||!P.loadVideoById)return;var n=Math.max(0,sec);"
+                + "aim=n;aimAt=Date.now();P.loadVideoById({videoId:'" + id + "',startSeconds:n});}"
                 + "function ctvState(){if(!P||!P.getPlayerState)return '';var s=P.getPlayerState();"
-                + "return JSON.stringify({t:P.getCurrentTime()||0,d:P.getDuration()||0,p:s===1||s===3});}"
+                + "return JSON.stringify({t:P.getCurrentTime()||0,d:P.getDuration()||0,p:s===1||s===3,ps:s});}"
                 // captions: the track list once the player has it (the captions module loads off), then the chosen one
                 + "var TL=[],CCON=false;function ctvTracks(){if(!P||!P.loadModule)return;P.loadModule('captions');var n=0;(function t(){"
                 + "var l=(P.getOption&&P.getOption('captions','tracklist'))||[];if(!l.length&&++n<12){setTimeout(t,500);return;}TL=l;"
@@ -762,12 +889,145 @@ public final class WebActivity extends Activity {
     }
 
     private void ytError(String code) {
-        Log.w(TAG, "YouTube embed error " + code + " for " + ytId);
+        notePlay("error " + code);
+        savePlayback(code);
+        // 5 is the HTML5 player error that has been killing a VP9 embed mid-video. 2, 101 and 150 are a bad
+        // parameter or an uploader block, so another load of the same video will not help.
+        if ("5".equals(code) && ytId != null && !isFinishing()) {
+            queueRecovery();
+            return;
+        }
         // 101/150: the uploader allows playback only on youtube.com and in YouTube's apps
         String why = code.equals("101") || code.equals("150") || code.startsWith("152")
                 ? "The uploader only allows this video on YouTube itself."
-                : code.equals("100") ? "This video is private or was removed." : "YouTube couldn't play this video (error " + code + ").";
-        android.widget.Toast.makeText(this, why, android.widget.Toast.LENGTH_LONG).show();
+                : code.equals("100") ? "This video is private or was removed." : "YouTube couldn't play this video.";
+        android.widget.Toast.makeText(this, why + " (error " + code + ") Saved to log.", android.widget.Toast.LENGTH_LONG).show();
+    }
+
+    /** Error 5 and a repeated stall share this. Three tries for this video, then stop. */
+    private void queueRecovery() {
+        if (ytId == null || isFinishing() || recoveryFailed) return;
+        if (recoveryTimes.size() >= RECOVERY_CAP) {
+            failRecovery();
+            return;
+        }
+        if (recoveryQueued) return;
+        long wait = 0;
+        if (lastRecoveryUptime > 0) {
+            long elapsed = android.os.SystemClock.uptimeMillis() - lastRecoveryUptime;
+            if (elapsed < 3_000) wait = 3_000 - elapsed;
+        }
+        recoveryQueued = true;
+        ui.postDelayed(recoveryTask, wait);
+    }
+
+    private final Runnable recoveryTask = new Runnable() {
+        @Override
+        public void run() {
+            recoveryQueued = false;
+            if (ytId == null || isFinishing() || web == null || recoveryFailed) return;
+            if (recoveryTimes.size() >= RECOVERY_CAP) {
+                failRecovery();
+                return;
+            }
+            int n = recoveryTimes.size() + 1;
+            recoveryTimes.addLast(android.os.SystemClock.uptimeMillis());
+            double failedAt = stT;
+            lastFailPos = failedAt;
+            recoveryOkLogged = false;
+            String action;
+            String spot;
+            double at;
+            boolean recreate;
+            if (n == 1) {
+                at = Math.max(0, failedAt - 2);
+                action = "reload";
+                spot = "-2";
+                recreate = false;
+            } else if (n == 2) {
+                at = failedAt + 5;
+                h264Video = true;
+                action = "skip";
+                spot = "+5";
+                recreate = true;
+            } else {
+                at = failedAt + 20;
+                h264Video = true;
+                action = "recreate";
+                spot = "+20";
+                recreate = true;
+            }
+            if (stD > 3) at = Math.min(at, Math.max(0, stD - 1));
+            at = Math.max(0, at);
+            recoveryFrom = at;
+            lastRecoveryUptime = android.os.SystemClock.uptimeMillis();
+            lastSeekDir = at + 0.5 < failedAt ? -1 : 1;
+            lastSeekMs = (long) (at * 1000);
+            lastSeekAt = lastRecoveryUptime;
+            boolean h264 = h264Video || preferH264;
+            saveReload(n, action, spot, failedAt, at);
+            if (!recreate) {
+                js("typeof ctvReload==='function'&&ctvReload(" + String.format(Locale.US, "%.1f", at) + ")");
+                return;
+            }
+            js("try{if(typeof P!=='undefined'&&P&&P.destroy)P.destroy();}catch(e){}");
+            web.loadDataWithBaseURL(EMBED_BASE, embedPage(ytId, Quality.maxHeight(WebActivity.this, quality), (int) at, h264),
+                    "text/html", "UTF-8", null);
+        }
+    };
+
+    private void failRecovery() {
+        if (recoveryFailed) return;
+        recoveryFailed = true;
+        recoveryQueued = false;
+        userPaused = true;
+        ui.removeCallbacks(recoveryTask);
+        setBuffering(false);
+        js("try{if(typeof P!=='undefined'&&P&&P.pauseVideo)P.pauseVideo();}catch(e){}");
+        saveReload(Math.max(recoveryTimes.size(), RECOVERY_CAP), "failed", "", stT, stT);
+        android.widget.Toast.makeText(this, "YouTube couldn't play this video. (error 5) Saved to log.",
+                android.widget.Toast.LENGTH_LONG).show();
+    }
+
+    private void saveReload(int attempt, String action, String spot, double failedAt, double at) {
+        notePlay(action + " " + attempt + " " + spot + " t=" + (int) at);
+        PlaybackLog.event(this, "reload", ytId, videoTitle, failedAt, stD, "embed",
+                docStartScript, docStartScript && ytId != null, playEvents, playCodec, attempt, action, spot,
+                h264Video || preferH264, at);
+    }
+
+    /** Buffering, or paused while the viewer did not press pause, for 10 seconds: one stall line, no toast. */
+    private void noteStall(int ps) {
+        boolean ended = playback.phase() == WebPlay.Phase.ENDED || ps == 0;
+        // a pause the viewer asked for is not a stall, even while the spinner is still up
+        boolean buffering = !userPaused && (bufferingOn || ps == 3);
+        boolean nearEnd = stD > 3 && stT + 3 >= stD;
+        boolean unexpectedPause = !ended && !nearEnd && !buffering && !userPaused && sawFrame
+                && (ps == 2 || (ps == Integer.MIN_VALUE && !stPlaying));
+        if (userPaused || ended || (!buffering && !unexpectedPause)) {
+            stallSince = 0;
+            stallLogged = false;
+            return;
+        }
+        long now = android.os.SystemClock.uptimeMillis();
+        if (stallSince == 0) stallSince = now;
+        else if (!stallLogged && now - stallSince >= 10_000) {
+            stallLogged = true;
+            notePlay("stall");
+            savePlayback("stall");
+        }
+    }
+
+    private void notePlay(String what) {
+        String line = what + " t=" + (int) stT;
+        if (!playEvents.isEmpty() && line.equals(playEvents.peekLast())) return;
+        playEvents.addLast(line);
+        while (playEvents.size() > 20) playEvents.removeFirst();
+    }
+
+    private void savePlayback(String code) {
+        PlaybackLog.event(this, code, ytId, videoTitle, stT, stD, ytId != null ? "embed" : "other",
+                docStartScript, docStartScript && ytId != null, playEvents, playCodec);
     }
 
     private String loadContentScript() {
@@ -852,7 +1112,7 @@ public final class WebActivity extends Activity {
         public boolean onConsoleMessage(android.webkit.ConsoleMessage m) {
             String msg = m.message() == null ? "" : m.message();
             if (msg.startsWith(PLAYING)) {
-                onFirstFrame(msg.substring(PLAYING.length()).trim());
+                if (playback.consoleStart() == WebPlay.Event.STARTED) onFirstFrame(msg.substring(PLAYING.length()).trim());
             } else if (msg.startsWith(BUFFER)) {
                 setBuffering(msg.endsWith("1"));
             } else if (msg.startsWith(TRACKS)) {
@@ -860,12 +1120,27 @@ public final class WebActivity extends Activity {
             } else if (msg.startsWith(CC)) {
                 if (captions != null) captions.onLine(msg.substring(CC.length()));
             } else if (msg.equals(ENDED)) {
-                endTicks = 99;
-                if (chrome != null) chrome.onEnded();
+                if (playback.consoleEnd() == WebPlay.Event.ENDED && chrome != null) chrome.onEnded();
             } else if (msg.startsWith(QUALITY)) {
                 onQuality(msg.substring(QUALITY.length()).trim());
             } else if (msg.startsWith(SDK_DIRECT)) {
                 StartTrace.mark("player SDK loaded as a cached script: " + msg.substring(SDK_DIRECT.length()));
+            } else if (msg.startsWith("ctv-yt-codec ")) {
+                String c = msg.substring("ctv-yt-codec ".length()).trim();
+                if (c.startsWith("block ")) notePlay("av1 " + c);
+                else if (!c.isEmpty()) {
+                    playCodec = c.length() > 160 ? c.substring(0, 160) : c;
+                    notePlay("codec " + playCodec);
+                }
+            } else if (msg.startsWith("ctv-yt-state ")) {
+                String st = msg.substring("ctv-yt-state ".length()).trim();
+                notePlay("state " + st);
+                try {
+                    lastPs = Integer.parseInt(st);
+                } catch (NumberFormatException ignored) {
+                    // quality and other notes stay in the event list only
+                }
+                noteStall(lastPs);
             } else if (ytId != null && msg.startsWith(YT_ERROR)) {
                 ytError(msg.substring(YT_ERROR.length()).trim());
             } else if (m.messageLevel() == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
@@ -907,7 +1182,7 @@ public final class WebActivity extends Activity {
     public boolean dispatchKeyEvent(KeyEvent ev) {
         int code = ev.getKeyCode();
         // player: the remote drives the video through JavaScript and never reaches the page's own focus
-        if (!firstFrame && code != KeyEvent.KEYCODE_BACK) return true;
+        if (playback.coverUp() && code != KeyEvent.KEYCODE_BACK) return true;
         if (chrome.dispatch(ev)) return true;
         if (chrome.optionsShowing()) return super.dispatchKeyEvent(ev);
         return true;
@@ -933,6 +1208,8 @@ public final class WebActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        recoveryTimes.clear();
+        recoveryFailed = true;
         watchdog.stop();
         ui.removeCallbacksAndMessages(null);
         if (chrome != null) chrome.release();

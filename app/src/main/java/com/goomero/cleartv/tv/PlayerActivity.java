@@ -66,6 +66,7 @@ public final class PlayerActivity extends Activity {
     private long blwSince;
     private int accent;
     private String serviceId = "";
+    private String playError;
     private int q;
     private String loggedFormat = "";
     private long resumeMs;
@@ -363,7 +364,8 @@ public final class PlayerActivity extends Activity {
 
             @Override
             public void onPlayerError(PlaybackException e) {
-                Log.w(TAG, "playback error " + e.getErrorCodeName() + ": " + e.getMessage());
+                playError = e.getErrorCodeName();
+                Log.w(TAG, "playback error " + playError + ": " + e.getMessage());
                 // a live stream that fell out of its window: back to the live edge (a few times a minute at most)
                 if (StallWatchdog.isBehindLiveWindow(e) && player != null) {
                     long now = android.os.SystemClock.uptimeMillis();
@@ -372,6 +374,7 @@ public final class PlayerActivity extends Activity {
                         blwCount = 0;
                     }
                     if (++blwCount <= 3) {
+                        playError = null;
                         Log.i(TAG, "behind the live window: back to the live edge");
                         quiet.reset();
                         player.seekToDefaultPosition();
@@ -462,6 +465,16 @@ public final class PlayerActivity extends Activity {
 
     /** The stream failed: the service's web player when it has one, otherwise say so. */
     private void fail() {
+        double pos = 0, dur = 0;
+        if (player != null) {
+            pos = player.getCurrentPosition() / 1000.0;
+            dur = player.getDuration() / 1000.0;
+            if (dur < 0) dur = 0;
+        }
+        PlaybackLog.event(this, playError == null ? "stall" : playError, "",
+                getIntent().getStringExtra(EXTRA_TITLE), pos, dur, "native", false, false, null,
+                Quality.codecOf(player));
+        playError = null;
         String web = getIntent().getStringExtra(EXTRA_WEB);
         if (web != null && !triedWeb) {
             triedWeb = true;
