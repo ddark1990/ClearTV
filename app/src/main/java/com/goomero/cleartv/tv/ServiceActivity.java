@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
@@ -67,6 +68,11 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private android.widget.ScrollView followedScroll;
+    private LinearLayout followedList;
+    private View railSpacer;
+    private int followedGen;
+    private boolean twitchLayout;
     private Source source;
     private Images images, heroImages;
     private FrameLayout heroBox, previewBox;
@@ -354,8 +360,19 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
                 }
             }));
         }
+        if ("twitch".equals(source.id())) {
+            followedScroll = new android.widget.ScrollView(c);
+            followedScroll.setVerticalScrollBarEnabled(false);
+            followedList = new LinearLayout(c);
+            followedList.setOrientation(LinearLayout.VERTICAL);
+            followedScroll.addView(followedList, new android.widget.ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            followedScroll.setVisibility(View.GONE);
+            rail.addView(followedScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        }
         View spacer = new View(c);
         rail.addView(spacer, apple ? new LinearLayout.LayoutParams(0, 1, 1) : new LinearLayout.LayoutParams(1, 0, 1));
+        railSpacer = spacer;
         accountItem = railItem("", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -363,7 +380,10 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
             }
         });
         updateAccountItem();
-        if (apple) row.addView(rail, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 40)));
+        refreshFollowedSidebar();
+        if ("twitch".equals(source.id())) {
+            arrangeTwitchLayout(c, row, rail, brand, bar);
+        } else if (apple) row.addView(rail, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 40)));
         else row.addView(rail, new LinearLayout.LayoutParams(Ui.dp(c, sidebar ? 212 : 172), ViewGroup.LayoutParams.MATCH_PARENT));
 
         // content
@@ -372,6 +392,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
         // apple: the title sits low on the backdrop; rail: inside the banner's lower half
         content.setPadding(apple ? Ui.dp(c, Ui.S1) : Ui.dp(c, Ui.S3), Ui.dp(c, apple ? 56 : sidebar ? 92 : 0), 0, 0);
         if (sidebar) content.setPadding(Ui.dp(c, Ui.S3 + Ui.S3), Ui.dp(c, 92), 0, 0);
+        if (twitchLayout) content.setPadding(Ui.dp(c, 4), Ui.dp(c, 4), 0, 0);
         String ads = com.goomero.cleartv.AdsNote.of(source.id());
         crumb = Ui.oneLine(Ui.kicker(c, ads == null ? source.name() : source.name() + " · " + ads, 11, Ui.SOFT));
         content.addView(crumb);
@@ -526,6 +547,283 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
         }
     }
 
+
+    /** Loads the signed-in Twitch followed-live list into the left sidebar. */
+    private void refreshFollowedSidebar() {
+        if (followedList == null || !"twitch".equals(source.id())) return;
+        final int gen = ++followedGen;
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                final List<Item> items = source.sidebarFollowedChannels();
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (gen != followedGen || isFinishing()) return;
+                        bindFollowedSidebar(items);
+                    }
+                });
+            }
+        });
+    }
+
+
+    /**
+     * Twitch only: nav moves into a compact top bar, and the followed-channels list becomes a full-height
+     * left pane beside the shelves. Other services keep their theme layout.
+     */
+    private void arrangeTwitchLayout(Context c, LinearLayout row, LinearLayout rail, LinearLayout brand, View bar) {
+        twitchLayout = true;
+        ViewGroup rowParent = (ViewGroup) row.getParent();
+        int rowIndex = rowParent.indexOfChild(row);
+        rowParent.removeView(row);
+
+        LinearLayout page = new LinearLayout(c);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(row.getPaddingLeft(), row.getPaddingTop(), row.getPaddingRight(), row.getPaddingBottom());
+        row.setPadding(0, 0, 0, 0);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+
+        LinearLayout top = new LinearLayout(c);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(Ui.dp(c, 4), 0, Ui.dp(c, 4), 0);
+
+        rail.removeView(brand);
+        rail.removeView(bar);
+        top.addView(brand, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        List<TextView> navs = new ArrayList<>();
+        navs.add(searchItem);
+        navs.addAll(navItems);
+        for (TextView t : navs) {
+            rail.removeView(t);
+            t.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(c, 36));
+            lp.leftMargin = Ui.dp(c, 6);
+            top.addView(t, lp);
+        }
+        View gap = new View(c);
+        top.addView(gap, new LinearLayout.LayoutParams(0, 1, 1));
+        rail.removeView(accountItem);
+        accountItem.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(c, 36));
+        alp.rightMargin = Ui.dp(c, 4);
+        top.addView(accountItem, alp);
+
+        if (followedScroll != null && followedScroll.getParent() == rail) rail.removeView(followedScroll);
+        if (railSpacer != null && railSpacer.getParent() == rail) rail.removeView(railSpacer);
+
+        LinearLayout side = new LinearLayout(c);
+        side.setOrientation(LinearLayout.VERTICAL);
+        side.setBackground(Ui.rounded(Ui.CARD_FILL, Ui.dp(c, Math.max(Ui.RADIUS, 8))));
+        side.setPadding(Ui.dp(c, 6), Ui.dp(c, 8), Ui.dp(c, 6), Ui.dp(c, 8));
+        if (followedScroll != null) {
+            followedScroll.setVisibility(View.VISIBLE);
+            side.addView(followedScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        LinearLayout.LayoutParams sideLp = new LinearLayout.LayoutParams(Ui.dp(c, 240), ViewGroup.LayoutParams.MATCH_PARENT);
+        sideLp.rightMargin = Ui.dp(c, 12);
+        row.addView(side, sideLp);
+
+        page.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 46)));
+        page.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        rowParent.addView(page, rowIndex, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void bindFollowedSidebar(List<Item> items) {
+        if (followedList == null) return;
+        followedList.removeAllViews();
+        followedScroll.setVisibility(View.VISIBLE);
+        if (railSpacer != null) railSpacer.setVisibility(View.GONE);
+        if (!source.signedIn()) {
+            TextView sign = Ui.text(this, "Sign in to see followed channels", 13, Ui.TEXT);
+            sign.setFocusable(true);
+            sign.setClickable(true);
+            sign.setPadding(Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10));
+            sign.setBackground(focusBg(0));
+            sign.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { account(); }
+            });
+            followedList.addView(sign);
+            return;
+        }
+        int liveCount = 0;
+        if (items != null) for (Item it : items) if (it.kind == Item.LIVE) liveCount++;
+        TextView head = Ui.kicker(this, liveCount > 0 ? ("FOLLOWED · " + liveCount + " LIVE") : "FOLLOWED CHANNELS", 11, Ui.MUTED);
+        head.setPadding(Ui.dp(this, 8), Ui.dp(this, 2), Ui.dp(this, 6), Ui.dp(this, 4));
+        followedList.addView(head);
+        if (items == null || items.isEmpty()) {
+            TextView empty = Ui.text(this, "No followed channels", 13, Ui.MUTED);
+            empty.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6));
+            followedList.addView(empty);
+            return;
+        }
+        boolean offlineHead = false;
+        for (final Item it : items) {
+            boolean live = it.kind == Item.LIVE;
+            if (!live && !offlineHead) {
+                offlineHead = true;
+                TextView oh = Ui.kicker(this, "OFFLINE", 11, Ui.MUTED);
+                oh.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 2));
+                followedList.addView(oh);
+            }
+            followedList.addView(followedRow(it, live), new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, live ? 42 : 36)));
+        }
+    }
+
+    private View followedRow(final Item it, final boolean live) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setFocusable(true);
+        row.setClickable(true);
+        row.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), 0);
+        row.setBackground(focusBg(0));
+        row.setTag(live);
+
+        final TextView avatar = Ui.text(this, it.title.isEmpty() ? "?" : it.title.substring(0, 1).toUpperCase(Locale.ROOT), 12, Ui.TEXT);
+        avatar.setGravity(Gravity.CENTER);
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(0xFF3A2A55);
+        avatar.setBackground(circle);
+        int av = Ui.dp(this, 28);
+        row.addView(avatar, new LinearLayout.LayoutParams(av, av));
+        if (it.avatar != null && !it.avatar.isEmpty()) {
+            final String url = it.avatar;
+            avatar.setTag(url);
+            Bitmap bmp = avatarCache.get(url);
+            if (bmp != null) setAvatar(avatar, bmp, live);
+            else loadAvatar(url);
+        }
+        if (!live) avatar.setAlpha(0.55f);
+
+        LinearLayout text = new LinearLayout(this);
+        text.setOrientation(LinearLayout.VERTICAL);
+        text.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 4), 0);
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = Ui.text(this, it.title, 14, live ? Ui.TEXT : Ui.MUTED);
+        name.setTypeface(name.getTypeface(), android.graphics.Typeface.BOLD);
+        Ui.oneLine(name);
+        top.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (live) {
+            String viewers = it.badge == null ? "" : it.badge.replace("LIVE · ", "");
+            TextView count = Ui.text(this, "● " + viewers, 12, 0xFFE91916);
+            top.addView(count);
+        } else {
+            top.addView(Ui.text(this, "Offline", 11, Ui.MUTED));
+        }
+        text.addView(top);
+        if (live) {
+            String game = it.subtitle == null ? "" : it.subtitle;
+            int dot = game.indexOf(" · ");
+            if (dot > 0) game = game.substring(0, dot);
+            TextView g = Ui.text(this, game, 11, Ui.MUTED);
+            Ui.oneLine(g);
+            text.addView(g);
+        }
+        row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (live) play(it);
+                else onClickItem(it);
+            }
+        });
+        return row;
+    }
+
+    /** Small profile pictures for the followed-channels sidebar: ~64px, up to 128 kept (well under 2 MB). */
+    private final android.util.LruCache<String, Bitmap> avatarCache = new android.util.LruCache<>(128);
+    private final java.util.concurrent.ExecutorService avatarIo = java.util.concurrent.Executors.newFixedThreadPool(3);
+    private final java.util.HashSet<String> avatarPending = new java.util.HashSet<>();
+
+    /** Downloads one avatar off the main thread and applies it to every sidebar row still waiting for that URL. */
+    private void loadAvatar(final String url) {
+        if (!avatarPending.add(url)) return;
+        avatarIo.execute(new Runnable() {
+            @Override public void run() {
+                final Bitmap bmp = decodeAvatar(url);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        avatarPending.remove(url);
+                        if (bmp == null || isFinishing() || followedList == null) return;
+                        avatarCache.put(url, bmp);
+                        applyAvatar(followedList, url, bmp);
+                    }
+                });
+            }
+        });
+    }
+
+    private void applyAvatar(ViewGroup group, String url, Bitmap bmp) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View v = group.getChildAt(i);
+            if (v instanceof ViewGroup) applyAvatar((ViewGroup) v, url, bmp);
+            else if (v instanceof TextView && url.equals(v.getTag())) {
+                Object live = ((View) v.getParent()).getTag();
+                setAvatar((TextView) v, bmp, Boolean.TRUE.equals(live));
+            }
+        }
+    }
+
+    private static Bitmap decodeAvatar(String url) {
+        try {
+            byte[] data = Http.get(url, null);
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(data, 0, data.length, o);
+            int sample = 1;
+            while (Math.max(o.outWidth, o.outHeight) / (sample * 2) >= 64) sample *= 2;
+            o = new BitmapFactory.Options();
+            o.inSampleSize = sample;
+            return BitmapFactory.decodeByteArray(data, 0, data.length, o);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    private void setAvatar(TextView avatar, Bitmap bmp, boolean live) {
+        int side = Math.min(bmp.getWidth(), bmp.getHeight());
+        Bitmap sq = Bitmap.createBitmap(bmp, (bmp.getWidth() - side) / 2, (bmp.getHeight() - side) / 2, side, side);
+        Bitmap out = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas canvas = new android.graphics.Canvas(out);
+        android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        canvas.drawCircle(side / 2f, side / 2f, side / 2f, paint);
+        paint.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN));
+        canvas.drawBitmap(sq, 0, 0, paint);
+        avatar.setText("");
+        avatar.setBackground(new BitmapDrawable(getResources(), out));
+        avatar.setAlpha(live ? 1f : 0.55f);
+    }
+
+    private View lastSidebarFocus;
+
+    private boolean sidebarRowFocusable(View v) {
+        return v != null && v.isFocusable() && v.getVisibility() == View.VISIBLE;
+    }
+
+    private View firstSidebarRow() {
+        if (followedList == null) return null;
+        for (int i = 0; i < followedList.getChildCount(); i++) {
+            View v = followedList.getChildAt(i);
+            if (sidebarRowFocusable(v)) return v;
+        }
+        return null;
+    }
+
+    /** The sidebar row to focus from a shelf: the last one focused there if it is still present, else the first. */
+    private View sidebarFocusTarget() {
+        if (followedScroll == null || followedScroll.getVisibility() != View.VISIBLE) return null;
+        if (lastSidebarFocus != null && lastSidebarFocus.getParent() == followedList && sidebarRowFocusable(lastSidebarFocus)) {
+            return lastSidebarFocus;
+        }
+        return firstSidebarRow();
+    }
+
     private void updateAccountItem() {
         String label = !source.signedIn() ? "Sign in"
                 : !source.profileName().isEmpty() ? source.profileName()
@@ -549,6 +847,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
         browse.section();
         final Source.Nav nav = source.navs().get(idx);
         selectedNav = idx;
+        if (idx == 0) refreshFollowedSidebar();
         stack.clear();
         searchBox.setVisibility(View.GONE);
         navTitle = nav.label;
@@ -622,6 +921,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
         super.onRestart();
         refreshContinue();
         applyHiddenChanges();
+        refreshFollowedSidebar();
     }
 
     /** Rebuilds the Continue watching row of the first section when it is on screen. */
@@ -1345,6 +1645,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
                 Toast.makeText(ServiceActivity.this, "✓ Signed in to " + s.name() + (who.isEmpty() ? "" : " as " + who),
                         Toast.LENGTH_LONG).show();
                 reload();
+                refreshFollowedSidebar();
                 if (s.hasProfiles()) {
                     profileAsked.add(s.id());
                     showProfiles(true);
@@ -1445,6 +1746,19 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
             return true;
         }
         if (code == KeyEvent.KEYCODE_MENU) return true;
+        if (twitchLayout && ev.getAction() == KeyEvent.ACTION_DOWN && code == KeyEvent.KEYCODE_DPAD_DOWN
+                && shelf != null && !shelf.isEmpty()) {
+            for (TextView t : navItems) {
+                if (t.hasFocus()) {
+                    shelf.requestFocus();
+                    return true;
+                }
+            }
+            if (accountItem != null && accountItem.hasFocus()) {
+                shelf.requestFocus();
+                return true;
+            }
+        }
         if (ev.getAction() == KeyEvent.ACTION_DOWN && code == KeyEvent.KEYCODE_DPAD_DOWN && searchBox.hasFocus() && !shelf.isEmpty()) {
             shelf.requestFocus();
             return true;
@@ -1453,6 +1767,28 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
             if (!shelf.isEmpty()) shelf.requestFocus();
             else if (searchBox.getVisibility() == View.VISIBLE) searchBox.requestFocus();
             return true;
+        }
+        if (twitchLayout && followedList != null && ev.getAction() == KeyEvent.ACTION_DOWN
+                && (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT || code == KeyEvent.KEYCODE_DPAD_UP)) {
+            View focused = getCurrentFocus();
+            boolean inSidebar = focused != null && focused.getParent() == followedList;
+            if (code == KeyEvent.KEYCODE_DPAD_LEFT && shelf != null && shelf.hasFocus() && shelf.focusCol() == 0) {
+                View target = sidebarFocusTarget();
+                if (target != null) {
+                    target.requestFocus();
+                    return true;
+                }
+            } else if (inSidebar && code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                lastSidebarFocus = focused;
+                if (shelf != null && !shelf.isEmpty()) shelf.requestFocus();
+                return true;
+            } else if (inSidebar && code == KeyEvent.KEYCODE_DPAD_UP && focused == firstSidebarRow()) {
+                lastSidebarFocus = focused;
+                View nav = navItems.isEmpty() ? searchItem : navItems.get(0);
+                if (nav != null) nav.requestFocus();
+                return true;
+            }
+            if (inSidebar) lastSidebarFocus = focused;
         }
         if (code == KeyEvent.KEYCODE_BACK) {
             if (ev.getAction() == KeyEvent.ACTION_UP) back();
@@ -1643,7 +1979,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
     /** This screen's source for {@code svc}, or a new one for a tile of another service (all-services search). */
     private Source sourceOrNew(String svc) {
         if (svc.equals(source.id())) return source;
-        if (!svc.equals("youtube") && !svc.equals("tubi") && !svc.equals("prime") && !svc.equals("paramount")) return null;
+        if (!svc.equals("youtube") && !svc.equals("tubi") && !svc.equals("prime") && !svc.equals("paramount") && !svc.equals("twitch")) return null;
         return Source.create(this, svc);
     }
 
@@ -1878,6 +2214,7 @@ public final class ServiceActivity extends Activity implements ShelfView.Listene
         if (codeCard != null) ((SignInCard) codeCard).close();
         if (profileCard != null) profileCard.close();
         io.shutdownNow();
+        avatarIo.shutdownNow();
         images.shutdown();
         heroImages.shutdown();
         if (preview != null) preview.release();

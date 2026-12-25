@@ -664,6 +664,11 @@ public final class PlayerChrome {
         });
     }
 
+    /** Whether the controls overlay is on screen (split-view badges follow it). */
+    public boolean overlayVisible() {
+        return overlay.getVisibility() == View.VISIBLE;
+    }
+
     public void hide() {
         overlay.setVisibility(View.GONE);
         placeCaption();
@@ -845,6 +850,19 @@ public final class PlayerChrome {
     }
 
     /** Every key of the player window; returns true when handled. */
+    /** Keeps the bottom HUD, captions and options panel inside the left column when a side panel is docked right. */
+    public void setRightInset(int px) {
+        int inset = Math.max(0, px);
+        View[] views = {overlay, captionView, pausedMark, skipChip, skipNote};
+        for (View v : views) {
+            if (v == null || !(v.getLayoutParams() instanceof FrameLayout.LayoutParams)) continue;
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) v.getLayoutParams();
+            lp.rightMargin = inset;
+            v.setLayoutParams(lp);
+        }
+        panel.setRightInset(inset);
+    }
+
     public boolean dispatch(KeyEvent ev) {
         int code = ev.getKeyCode();
         boolean down = ev.getAction() == KeyEvent.ACTION_DOWN, up = ev.getAction() == KeyEvent.ACTION_UP;

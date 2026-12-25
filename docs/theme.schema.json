@@ -721,7 +721,7 @@
             "service:prime",
             "service:tubi",
             "service:pluto",
-            "service:paramount"
+            "service:paramount", "service:twitch"
           ]
         },
         "title": {

@@ -19,6 +19,8 @@ public final class Item {
     /** Extra service data (YouTube browse params, Prime detail path). */
     public final String extra;
     public String description = "";
+    /** Profile avatar URL for sidebar rows, when known. */
+    public String avatar = "";
     /** The service a tile belongs to when it is shown outside that service (all-services search), else null. */
     public String service;
     /**

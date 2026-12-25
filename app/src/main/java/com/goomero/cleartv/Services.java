@@ -73,6 +73,9 @@ final class Services {
             new Service("paramount", "Paramount+", "https://www.paramountplus.com/", Prefs.UA_DESKTOP, Prefs.NAV_FOCUS,
                     new String[]{"paramountplus.com", "pplusstatic.com", "cbsig.net"}, "www.paramountplus.com",
                     "Movies, shows & live", com.goomero.cleartv.tv.ServiceActivity.class),
+            new Service("twitch", "Twitch", "https://www.twitch.tv/", Prefs.UA_DESKTOP, Prefs.NAV_FOCUS,
+                    new String[]{"twitch.tv", "ttvnw.net", "jtvnw.net"}, "www.twitch.tv",
+                    "Live streams & games", com.goomero.cleartv.tv.ServiceActivity.class),
             // Tubi and Pluto TV are last, and they carry the live-ads note
             new Service("tubi", "Tubi", "https://tubitv.com/home", Prefs.UA_DESKTOP, Prefs.NAV_FOCUS,
                     new String[]{"tubitv.com", "tubi.tv"}, "tubitv.com", "Free movies & TV",

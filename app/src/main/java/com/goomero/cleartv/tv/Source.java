@@ -54,6 +54,8 @@ public abstract class Source {
         public String hls;
         /** {@link #hls} is a DASH manifest (MPD). */
         public boolean dash;
+        /** {@link #hls} is a direct progressive video file (e.g. MP4 clip). */
+        public boolean progressive;
         /** Widevine license URL for a protected stream, and the headers its license requests need (in memory only). */
         public String drmLicenseUrl;
         public Map<String, String> drmHeaders;
@@ -90,6 +92,8 @@ public abstract class Source {
                 return new PrimeSource(c);
             case "paramount":
                 return new ParamountSource(c);
+            case "twitch":
+                return new TwitchSource(c);
             case "all":
                 return new AllSource(c);
             default:
@@ -110,6 +114,16 @@ public abstract class Source {
 
     /** Asset key of the logo in assets/icons. */
     public abstract String iconKey();
+
+    /** Live and offline followed channels for the Twitch sidebar. Live items first. */
+    public List<Item> sidebarFollowedChannels() {
+        return sidebarFollowedLive();
+    }
+
+    /** Live channels the signed-in account follows, for the left sidebar. Empty when not supported. */
+    public List<Item> sidebarFollowedLive() {
+        return java.util.Collections.emptyList();
+    }
 
     public abstract List<Nav> navs();
 

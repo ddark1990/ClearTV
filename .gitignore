@@ -39,3 +39,7 @@ tmp/
 
 # Personal agent notes (kept locally, not published)
 .agent/
+
+# Python caches from the TV testing MCP
+tools/tv-test-mcp/**/__pycache__/
+tools/tv-test-mcp/.pytest_cache/

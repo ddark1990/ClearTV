@@ -159,6 +159,7 @@ public final class SettingsActivity extends Activity {
                 {"prime", "Prime Video", "ad and tracker requests blocked; stitched ad breaks run muted at 16x"},
                 {"tubi", "Tubi", "ClearTV's player never requests Tubi's ad breaks"},
                 {"paramount", "Paramount+", "ad and tracker requests blocked; stitched ad breaks run muted at 16x"},
+                {"twitch", "Twitch", "on-device HLS proxy swaps ad breaks to clean backup streams"},
                 {"pluto", "Pluto TV", "live ads are part of the broadcast stream and stay"}}) {
             add(new Row() {
                 public String label() {
@@ -779,6 +780,7 @@ public final class SettingsActivity extends Activity {
             case "tubi": return "Tubi";
             case "prime": return "Prime Video";
             case "paramount": return "Paramount+";
+            case "twitch": return "Twitch";
             default: return id;
         }
     }

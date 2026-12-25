@@ -11,7 +11,7 @@ import android.text.TextUtils;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
-import android.view.SurfaceView;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -35,6 +35,7 @@ import com.goomero.cleartv.Ui;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -52,14 +53,60 @@ public final class PlayerActivity extends Activity {
             EXTRA_SUBTITLE = "subtitle", EXTRA_LIVE = "live", EXTRA_ACCENT = "accent", EXTRA_SERVICE = "service",
             EXTRA_WEB = "web", EXTRA_WEB_TV = "webTv", EXTRA_DOMAINS = "domains", EXTRA_SERVICE_ID = "serviceId",
             EXTRA_PRESSED = "pressed", EXTRA_CAPTIONS = "captions", EXTRA_CAPTIONS_LABEL = "captionsLabel",
-            EXTRA_DASH = "dash", EXTRA_DRM_URL = "drmUrl", EXTRA_DRM_HEADERS = "drmHeaders";
+            EXTRA_DASH = "dash", EXTRA_PROGRESSIVE = "progressive", EXTRA_DRM_URL = "drmUrl", EXTRA_DRM_HEADERS = "drmHeaders";
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private ExoPlayer player;
-    private SurfaceView surface;
+    private TextureView surface;
     private Box box;
     private TextView status;
+    private TextView adPill;
+    private TwitchChatView chatView;
+    private boolean chatOpen;
+    private TwitchSource twitchSource;
+    private volatile Boolean twitchFollowing;
+    private String hlsUrl;
+    private Item currentItem;
     private PlayerChrome chrome;
+    private final TwitchHls.LiveRecoveryBudget liveRecovery = new TwitchHls.LiveRecoveryBudget();
+    // split view: a second live Twitch stream on the right half
+    private ExoPlayer player2;
+    private TextureView surface2;
+    private Box box2;
+    private View divider;
+    private LinearLayout splitRow;
+    private FrameLayout rootView;
+    private String hlsUrl2;
+    private String leftName = "", rightName = "";
+    private Item rightItem;
+    private boolean splitActive;
+    private int audioMode = TwitchHls.SplitAudio.LEFT;
+    private final TwitchHls.LiveRecoveryBudget liveRecovery2 = new TwitchHls.LiveRecoveryBudget();
+    private TextView badgeLeft, badgeRight;
+    private android.widget.ScrollView splitPicker;
+    private LinearLayout splitPickerList;
+    private int splitGen;
+    private final Runnable badgeTick = new Runnable() {
+        @Override public void run() {
+            if (!splitActive) return;
+            updateBadges();
+            main.postDelayed(this, 500);
+        }
+    };
+    private final Runnable adStatusTick = new Runnable() {
+        @Override public void run() {
+            if (adPill != null && hlsUrl != null) {
+                String s = TwitchAdBlockProxy.statusForUrl(hlsUrl);
+                if (s != null && !s.isEmpty()) {
+                    adPill.setText(s.toUpperCase(Locale.ROOT));
+                    adPill.setVisibility(View.VISIBLE);
+                } else {
+                    adPill.setVisibility(View.GONE);
+                }
+            }
+            main.postDelayed(this, 1000);
+        }
+    };
     private boolean live, triedWeb, captionsOn;
     private StallWatchdog watchdog;
     private int blwCount;
@@ -87,6 +134,7 @@ public final class PlayerActivity extends Activity {
         Intent i = new Intent(c, PlayerActivity.class);
         i.putExtra(EXTRA_HLS, p.hls);
         i.putExtra(EXTRA_DASH, p.dash);
+        i.putExtra(EXTRA_PROGRESSIVE, p.progressive);
         if (p.drmLicenseUrl != null) i.putExtra(EXTRA_DRM_URL, p.drmLicenseUrl);
         if (p.drmHeaders != null) i.putExtra(EXTRA_DRM_HEADERS, new HashMap<>(p.drmHeaders));
         i.putExtra(EXTRA_UA, p.userAgent);
@@ -114,6 +162,24 @@ public final class PlayerActivity extends Activity {
         accent = in.getIntExtra(EXTRA_ACCENT, Ui.ACCENT);
         live = in.getBooleanExtra(EXTRA_LIVE, false);
         serviceId = in.getStringExtra(EXTRA_SERVICE_ID) == null ? "" : in.getStringExtra(EXTRA_SERVICE_ID);
+        hlsUrl = in.getStringExtra(EXTRA_HLS);
+        currentItem = Library.decode(in.getStringExtra(Launcher.EXTRA_ITEM));
+        if ("twitch".equals(serviceId)) {
+            twitchSource = new TwitchSource(this);
+            if (twitchSource.signedIn() && currentItem != null) {
+                final String login = TwitchSource.channelLogin(currentItem);
+                if (!login.isEmpty()) {
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                twitchFollowing = twitchSource.isFollowingChannel(login);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }, "ctv-twitch-follow-chk").start();
+                }
+            }
+        }
         q = Quality.get(this, serviceId);
         StartTrace.mark("player screen");
         buildUi(in.getStringExtra(EXTRA_SERVICE), in.getStringExtra(EXTRA_TITLE), in.getStringExtra(EXTRA_SUBTITLE));
@@ -124,8 +190,9 @@ public final class PlayerActivity extends Activity {
         Context c = this;
         FrameLayout root = new FrameLayout(c);
         root.setBackgroundColor(0xFF000000);
+        rootView = root;
         box = new Box(c);
-        surface = new SurfaceView(c);
+        surface = new TextureView(c);
         box.addView(surface, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
         root.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -133,6 +200,18 @@ public final class PlayerActivity extends Activity {
         status.setPadding(Ui.dp(c, Ui.S2), Ui.dp(c, Ui.S1), Ui.dp(c, Ui.S2), Ui.dp(c, Ui.S1));
         status.setBackground(Ui.rounded(0xCC060809, Ui.dp(c, Ui.RADIUS)));
         root.addView(status, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+
+        adPill = Ui.kicker(c, "", 11, 0xFFE9D8FF);
+        adPill.setPadding(Ui.dp(c, 12), Ui.dp(c, 6), Ui.dp(c, 12), Ui.dp(c, 6));
+        adPill.setBackground(Ui.rounded(0xCC241240, Ui.dp(c, Ui.RADIUS)));
+        adPill.setVisibility(View.GONE);
+        chatView = new TwitchChatView(c);
+        chatView.setVisibility(View.GONE);
+        root.addView(chatView, new FrameLayout.LayoutParams(Ui.dp(c, 360), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END));
+
+        FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        pillLp.setMargins(0, Ui.dp(c, 20), Ui.dp(c, 24), 0);
+        root.addView(adPill, pillLp);
 
         chrome = new PlayerChrome(c, root, accent, new PlayerChrome.Target() {
             @Override public boolean isLive() {
@@ -166,6 +245,67 @@ public final class PlayerActivity extends Activity {
                     actions.add(new Runnable() {
                         @Override public void run() {
                             setCaptions(!captionsOn);
+                        }
+                    });
+                }
+                if ("twitch".equals(serviceId) && currentItem != null) {
+                    final String chLogin = TwitchSource.channelLogin(currentItem);
+                    if (live && !chLogin.isEmpty()) {
+                        if (splitActive) {
+                            labels.add(splitAudioLabel());
+                            actions.add(new Runnable() {
+                                @Override public void run() { cycleAudio(); if (splitActive && chrome != null) chrome.options(); }
+                            });
+                            labels.add("Change 2nd stream");
+                            actions.add(new Runnable() {
+                                @Override public void run() { openSplitPicker(true); }
+                            });
+                            labels.add("Swap streams");
+                            actions.add(new Runnable() {
+                                @Override public void run() { swapSplit(); }
+                            });
+                            labels.add("Close 2nd stream");
+                            actions.add(new Runnable() {
+                                @Override public void run() { closeSplitView(); }
+                            });
+                        } else {
+                            labels.add("Split view: Add 2nd stream");
+                            actions.add(new Runnable() {
+                                @Override public void run() { openSplitPicker(false); }
+                            });
+                        }
+                        labels.add(chatOpen ? "Live Chat: On (Hide)" : "Live Chat: Off (Show)");
+                        actions.add(new Runnable() {
+                            @Override public void run() {
+                                toggleTwitchChat(chLogin);
+                            }
+                        });
+                        if (chatOpen && twitchSource != null && twitchSource.signedIn()) {
+                            labels.add("Send Chat Message");
+                            actions.add(new Runnable() {
+                                @Override public void run() {
+                                    promptTwitchChatSend();
+                                }
+                            });
+                        }
+                    }
+                    if (twitchSource != null && twitchSource.signedIn() && !chLogin.isEmpty()) {
+                        final boolean following = Boolean.TRUE.equals(twitchFollowing);
+                        labels.add(following ? "Following ✓ (Unfollow)" : "+ Follow " + chLogin);
+                        actions.add(new Runnable() {
+                            @Override public void run() {
+                                toggleTwitchFollow(chLogin, !following);
+                            }
+                        });
+                    }
+                    final boolean fav = Library.isFavorite(PlayerActivity.this, serviceId, currentItem.id);
+                    labels.add(fav ? "Remove from Favorites" : "Add to Favorites");
+                    actions.add(new Runnable() {
+                        @Override public void run() {
+                            boolean now = Library.toggleFavorite(PlayerActivity.this, serviceId, currentItem);
+                            android.widget.Toast.makeText(PlayerActivity.this,
+                                    now ? "Added to Twitch Favorites" : "Removed from Twitch Favorites",
+                                    android.widget.Toast.LENGTH_SHORT).show();
                         }
                     });
                 }
@@ -318,10 +458,12 @@ public final class PlayerActivity extends Activity {
         @SuppressWarnings("unchecked")
         Map<String, String> drmHeaders = (Map<String, String>) in.getSerializableExtra(EXTRA_DRM_HEADERS);
         String agent = ua != null ? ua : Http.DESKTOP_UA;
-        // a DASH manifest (Paramount+ episodes and films, Widevine) or an HLS playlist (everything else)
+        // DASH (Widevine), progressive MP4 (Twitch clips), or HLS (everything else)
         androidx.media3.exoplayer.source.MediaSource.Factory media = in.getBooleanExtra(EXTRA_DASH, false)
                 ? FastLoad.dash(agent, headers, in.getStringExtra(EXTRA_DRM_URL), drmHeaders, serviceId)
-                : FastLoad.hls(agent, headers, 0);
+                : (in.getBooleanExtra(EXTRA_PROGRESSIVE, false)
+                        ? FastLoad.progressive(agent, headers)
+                        : FastLoad.hls(agent, headers, 0));
         player = Quality.build(this, media, load, q);
         quiet = new FastLoad.QuietBuffering(main, serviceId, new Runnable() {
             @Override
@@ -335,7 +477,7 @@ public final class PlayerActivity extends Activity {
                 .setPreferredAudioLanguage("en")
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                 .build());
-        player.setVideoSurfaceView(surface);
+        player.setVideoTextureView(surface);
         player.addListener(new Player.Listener() {
             @Override
             public void onPlaybackStateChanged(int s) {
@@ -367,6 +509,25 @@ public final class PlayerActivity extends Activity {
                 playError = e.getErrorCodeName();
                 Log.w(TAG, "playback error " + playError + ": " + e.getMessage());
                 // a live stream that fell out of its window: back to the live edge (a few times a minute at most)
+                if (player != null && "twitch".equals(serviceId)
+                        && TwitchHls.isRecoverableLiveError(e.errorCode, e, hlsUrl)
+                        && liveRecovery.tryAcquire()) {
+                    playError = null;
+                    Log.w(TAG, "recoverable live error " + e.getErrorCodeName() + "; reconnecting ("
+                            + liveRecovery.used() + "/" + TwitchHls.LiveRecoveryBudget.MAX + ")");
+                    quiet.reset();
+                    showStatus("Reconnecting…");
+                    // short backoff so a playlist that is mid-rewrite settles before the player reloads it
+                    main.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (player == null || isFinishing()) return;
+                            player.seekToDefaultPosition();
+                            player.prepare();
+                            player.setPlayWhenReady(true);
+                        }
+                    }, 600);
+                    return;
+                }
                 if (StallWatchdog.isBehindLiveWindow(e) && player != null) {
                     long now = android.os.SystemClock.uptimeMillis();
                     if (now - blwSince > 60_000) {
@@ -461,6 +622,7 @@ public final class PlayerActivity extends Activity {
         player.setPlayWhenReady(true);
         chrome.show();
         chrome.hidePausedMark();
+        if ("twitch".equals(serviceId)) main.postDelayed(adStatusTick, 1000);
     }
 
     /** The stream failed: the service's web player when it has one, otherwise say so. */
@@ -528,6 +690,17 @@ public final class PlayerActivity extends Activity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent ev) {
         if (player == null && ev.getKeyCode() != KeyEvent.KEYCODE_BACK) return true;
+        if (splitPicker != null && splitPicker.getVisibility() == View.VISIBLE) {
+            if (ev.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (ev.getAction() == KeyEvent.ACTION_UP) closeSplitPicker();
+                return true;
+            }
+            return super.dispatchKeyEvent(ev);
+        }
+        if (splitActive && ev.getKeyCode() == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            if (ev.getAction() == KeyEvent.ACTION_DOWN && ev.getRepeatCount() == 0) cycleAudio();
+            return true;
+        }
         if (chrome.dispatch(ev)) return true;
         return super.dispatchKeyEvent(ev);
     }
@@ -536,6 +709,7 @@ public final class PlayerActivity extends Activity {
     protected void onStop() {
         super.onStop();
         chrome.saveProgress();
+        if (player2 != null) player2.setPlayWhenReady(false);
         if (player != null) player.setPlayWhenReady(false);
     }
 
@@ -549,7 +723,490 @@ public final class PlayerActivity extends Activity {
             player.release();
             player = null;
         }
+        if (chatView != null) chatView.stop();
+        releaseSecond();
+        TwitchAdBlockProxy.stopForUrl(hlsUrl);
         super.onDestroy();
+    }
+
+    /** Keeps the centred status text ("Loading…", errors) inside the video column while chat is docked. */
+    private void setStatusInset(int px) {
+        if (status == null || !(status.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) status.getLayoutParams();
+        lp.rightMargin = Math.max(0, px);
+        status.setLayoutParams(lp);
+    }
+
+    // ----------------------------------------------------------------------------- split view
+
+    private String primaryLogin() {
+        return currentItem == null ? "" : TwitchSource.channelLogin(currentItem);
+    }
+
+    private void openSplitPicker(final boolean changing) {
+        if (twitchSource == null) return;
+        if (splitPicker == null) {
+            splitPicker = new android.widget.ScrollView(this);
+            splitPicker.setBackgroundColor(0xF00B0A10);
+            splitPickerList = new LinearLayout(this);
+            splitPickerList.setOrientation(LinearLayout.VERTICAL);
+            splitPickerList.setPadding(Ui.dp(this, 48), Ui.dp(this, 32), Ui.dp(this, 48), Ui.dp(this, 32));
+            splitPicker.addView(splitPickerList, new android.widget.ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(Ui.dp(this, 560), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
+            rootView.addView(splitPicker, lp);
+        }
+        splitPickerList.removeAllViews();
+        TextView title = Ui.text(this, changing ? "Change 2nd stream" : "Split view · Add 2nd stream", 22, Ui.TEXT);
+        splitPickerList.addView(title);
+        TextView loading = Ui.text(this, "Loading live channels…", 14, Ui.V_MUTED);
+        splitPickerList.addView(loading);
+        splitPicker.setVisibility(View.VISIBLE);
+        splitPicker.bringToFront();
+        final int gen = ++splitGen;
+        final String excludeLeft = primaryLogin();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final List<Item> items = twitchSource.splitCandidates(excludeLeft);
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (gen != splitGen || isFinishing() || splitPicker.getVisibility() != View.VISIBLE) return;
+                        bindSplitPicker(items);
+                    }
+                });
+            }
+        }, "ctv-split-picker").start();
+    }
+
+    private void bindSplitPicker(List<Item> items) {
+        splitPickerList.removeAllViews();
+        TextView title = Ui.text(this, splitActive ? "Change 2nd stream" : "Split view · Add 2nd stream", 22, Ui.TEXT);
+        title.setPadding(0, 0, 0, Ui.dp(this, 8));
+        splitPickerList.addView(title);
+        if (items == null || items.isEmpty()) {
+            splitPickerList.addView(Ui.text(this, "No other live channels right now.", 14, Ui.V_MUTED));
+            return;
+        }
+        boolean topHead = false, followHead = false;
+        View first = null;
+        String rightLogin = rightItem == null ? "" : TwitchSource.channelLogin(rightItem);
+        for (final Item it : items) {
+            boolean followed = "FOLLOWING".equals(it.description);
+            if (followed && !followHead) {
+                followHead = true;
+                splitPickerList.addView(pickerHead("FOLLOWED · LIVE"));
+            } else if (!followed && !topHead) {
+                topHead = true;
+                splitPickerList.addView(pickerHead("TOP LIVE CHANNELS"));
+            }
+            if (splitActive && TwitchSource.channelLogin(it).equals(rightLogin)) continue;
+            String viewers = it.badge == null ? "" : it.badge.replace("LIVE · ", "");
+            String game = it.subtitle == null ? "" : it.subtitle;
+            int dot = game.indexOf(" · ");
+            if (dot > 0) game = game.substring(0, dot);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+            row.setFocusable(true);
+            row.setClickable(true);
+            row.setBackground(pickerFocus());
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            TextView name = Ui.text(this, it.title, 16, Ui.TEXT);
+            name.setTypeface(name.getTypeface(), android.graphics.Typeface.BOLD);
+            Ui.oneLine(name);
+            top.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            top.addView(Ui.text(this, "● " + viewers, 13, 0xFFE91916));
+            row.addView(top);
+            TextView g = Ui.text(this, game, 12, Ui.V_MUTED);
+            Ui.oneLine(g);
+            row.addView(g);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    closeSplitPicker();
+                    startSecond(it);
+                }
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = Ui.dp(this, 2);
+            splitPickerList.addView(row, rlp);
+            if (first == null) first = row;
+        }
+        if (first != null) first.requestFocus();
+    }
+
+    private TextView pickerHead(String s) {
+        TextView h = Ui.kicker(this, s, 11, Ui.V_MUTED);
+        h.setPadding(Ui.dp(this, 12), Ui.dp(this, 12), 0, Ui.dp(this, 4));
+        return h;
+    }
+
+    private android.graphics.drawable.StateListDrawable pickerFocus() {
+        android.graphics.drawable.StateListDrawable sl = new android.graphics.drawable.StateListDrawable();
+        GradientDrawable f = new GradientDrawable();
+        f.setColor(0xFF2A1B45);
+        f.setCornerRadius(Ui.dp(this, 8));
+        f.setStroke(Ui.dp(this, 2), accent);
+        sl.addState(new int[]{android.R.attr.state_focused}, f);
+        GradientDrawable n = new GradientDrawable();
+        n.setColor(0x00000000);
+        sl.addState(new int[]{}, n);
+        return sl;
+    }
+
+    private void closeSplitPicker() {
+        splitGen++;
+        if (splitPicker != null) splitPicker.setVisibility(View.GONE);
+    }
+
+    /** Starts (or replaces) the right-hand stream. The left stream keeps playing. */
+    private void startSecond(final Item it) {
+        final String login = TwitchSource.channelLogin(it);
+        if (login.isEmpty()) return;
+        android.widget.Toast.makeText(this, "Opening " + it.title + "…", android.widget.Toast.LENGTH_SHORT).show();
+        final int gen = ++splitGen;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String url = null;
+                String err = null;
+                try {
+                    url = twitchSource.splitStreamUrl(login);
+                } catch (IOException e) {
+                    err = e.getMessage();
+                }
+                final String fUrl = url, fErr = err;
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (gen != splitGen || isFinishing()) {
+                            if (fUrl != null) TwitchAdBlockProxy.stopForUrl(fUrl);
+                            return;
+                        }
+                        if (fUrl == null) {
+                            android.widget.Toast.makeText(PlayerActivity.this,
+                                    "Couldn't open " + it.title + (fErr == null ? "" : ": " + fErr), android.widget.Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        attachSecond(it, fUrl);
+                    }
+                });
+            }
+        }, "ctv-split-start").start();
+    }
+
+    private void attachSecond(Item it, String url) {
+        releaseSecondPlayerOnly();
+        if (!splitActive) enterSplitLayout();
+        rightItem = it;
+        hlsUrl2 = url;
+        rightName = it.title;
+        leftName = currentItem != null && !currentItem.title.isEmpty() ? currentItem.title : primaryLogin();
+        DefaultLoadControl load = new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(10_000, 20_000, 1_500, 3_000)
+                .setTargetBufferBytes(8 * 1024 * 1024)
+                .setPrioritizeTimeOverSizeThresholds(false)
+                .build();
+        player2 = Quality.build(this, FastLoad.hls(Http.DESKTOP_UA, null, 0), load, q);
+        noAudioFocus(player2);
+        noAudioFocus(player);
+        capSplit(player2);
+        player2.setVideoTextureView(surface2);
+        player2.addListener(new Player.Listener() {
+            @Override public void onVideoSizeChanged(VideoSize v) {
+                if (v.width > 0 && v.height > 0 && box2 != null) box2.setAspect(v.width * v.pixelWidthHeightRatio / v.height);
+                Log.i("CTV.Split", "player2 video " + v.width + "x" + v.height);
+            }
+            @Override public void onPlaybackStateChanged(int st) {
+                if (st == Player.STATE_READY && player2 != null) {
+                    applyAudio();
+                    androidx.media3.common.Format f = Quality.selectedVideo(player2);
+                    Log.i("CTV.Split", "player2 ready " + Quality.describe(f) + " state=" + player2.getPlaybackState());
+                }
+            }
+            @Override public void onPlayerError(PlaybackException e) {
+                Log.w("CTV.Split", "player2 error " + e.getErrorCodeName() + ": " + e.getMessage());
+                if (player2 != null && TwitchHls.isRecoverableLiveError(e.errorCode, e, hlsUrl2) && liveRecovery2.tryAcquire()) {
+                    Log.w("CTV.Split", "player2 reconnecting (" + liveRecovery2.used() + "/" + TwitchHls.LiveRecoveryBudget.MAX + ")");
+                    final ExoPlayer p = player2;
+                    main.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (player2 != p || isFinishing()) return;
+                            p.seekToDefaultPosition();
+                            p.prepare();
+                            p.setPlayWhenReady(true);
+                        }
+                    }, 600);
+                    return;
+                }
+                android.widget.Toast.makeText(PlayerActivity.this, "2nd stream stopped: " + rightName, android.widget.Toast.LENGTH_LONG).show();
+                closeSplitView();
+            }
+        });
+        player2.setMediaItem(MediaItem.fromUri(url));
+        player2.prepare();
+        player2.setPlayWhenReady(true);
+        audioMode = TwitchHls.SplitAudio.LEFT;
+        applyAudio();
+        Log.i("CTV.Split", "split started left=" + leftName + " right=" + rightName);
+    }
+
+    /** Split view plays two streams at once: neither may pause or duck the other over audio focus. */
+    private void noAudioFocus(ExoPlayer p) {
+        if (p == null) return;
+        androidx.media3.common.AudioAttributes attrs = new androidx.media3.common.AudioAttributes.Builder()
+                .setUsage(androidx.media3.common.C.USAGE_MEDIA)
+                .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build();
+        p.setAudioAttributes(attrs, false);
+    }
+
+    private void capSplit(ExoPlayer p) {
+        if (p == null) return;
+        p.setTrackSelectionParameters(p.getTrackSelectionParameters().buildUpon().setMaxVideoSize(1280, 720).build());
+    }
+
+    private void enterSplitLayout() {
+        if (chatOpen && chatView != null) {
+            toggleTwitchChat(primaryLogin());
+        }
+        splitActive = true;
+        ViewGroup parent = (ViewGroup) box.getParent();
+        if (splitRow == null) {
+            splitRow = new LinearLayout(this);
+            splitRow.setOrientation(LinearLayout.HORIZONTAL);
+            splitRow.setBackgroundColor(0xFF000000);
+            box2 = new Box(this);
+            surface2 = new TextureView(this);
+            box2.addView(surface2, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+            divider = new View(this);
+            divider.setBackgroundColor(0xFF1A1A1F);
+            badgeLeft = splitBadge();
+            badgeRight = splitBadge();
+            rootView.addView(badgeLeft, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
+            rootView.addView(badgeRight, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END));
+            ((FrameLayout.LayoutParams) badgeLeft.getLayoutParams()).setMargins(Ui.dp(this, 24), Ui.dp(this, 20), 0, 0);
+            ((FrameLayout.LayoutParams) badgeRight.getLayoutParams()).setMargins(0, Ui.dp(this, 20), Ui.dp(this, 24), 0);
+        }
+        int index = parent.indexOfChild(box);
+        parent.removeView(box);
+        splitRow.removeAllViews();
+        splitRow.addView(box, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+        splitRow.addView(divider, new LinearLayout.LayoutParams(Ui.dp(this, 2), ViewGroup.LayoutParams.MATCH_PARENT));
+        splitRow.addView(box2, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+        parent.addView(splitRow, index, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        capSplit(player);
+        main.removeCallbacks(badgeTick);
+        main.post(badgeTick);
+    }
+
+    private TextView splitBadge() {
+        TextView t = Ui.kicker(this, "", 12, Ui.TEXT);
+        t.setPadding(Ui.dp(this, 10), Ui.dp(this, 5), Ui.dp(this, 10), Ui.dp(this, 5));
+        t.setBackground(Ui.rounded(0xCC060809, Ui.dp(this, Ui.RADIUS)));
+        t.setVisibility(View.GONE);
+        return t;
+    }
+
+    private void updateBadges() {
+        if (badgeLeft == null) return;
+        boolean show = splitActive && chrome != null && (chrome.overlayVisible() || chrome.optionsShowing());
+        badgeLeft.setVisibility(show ? View.VISIBLE : View.GONE);
+        badgeRight.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        boolean leftAudible = TwitchHls.SplitAudio.leftVolume(audioMode) > 0f;
+        boolean rightAudible = TwitchHls.SplitAudio.rightVolume(audioMode) > 0f;
+        badgeLeft.setText(leftName + (leftAudible ? "  🔊" : "  🔇"));
+        badgeRight.setText(rightName + (rightAudible ? "  🔊" : "  🔇"));
+    }
+
+    private void applyAudio() {
+        float l = TwitchHls.SplitAudio.leftVolume(audioMode);
+        float r = splitActive ? TwitchHls.SplitAudio.rightVolume(audioMode) : 0f;
+        if (player != null) player.setVolume(splitActive ? l : 1f);
+        if (player2 != null) player2.setVolume(r);
+        Log.i("CTV.Split", "audio " + TwitchHls.SplitAudio.label(audioMode) + " player1=" + (splitActive ? l : 1f)
+                + " player2=" + r);
+        updateBadges();
+    }
+
+    /** Options row: which side is audible, with the channel on that side, and that OK switches it. */
+    private String splitAudioLabel() {
+        String who = audioMode == TwitchHls.SplitAudio.RIGHT ? "Right only · " + rightName
+                : audioMode == TwitchHls.SplitAudio.BOTH ? "Both · " + leftName + " + " + rightName
+                : "Left only · " + leftName;
+        return "Audio: " + who + "  (OK switches)";
+    }
+
+    private void cycleAudio() {
+        audioMode = TwitchHls.SplitAudio.next(audioMode);
+        applyAudio();
+        android.widget.Toast.makeText(this, splitAudioLabel(), android.widget.Toast.LENGTH_SHORT).show();
+        // The Options row reopens Options itself (see splitAudioAction) so the new choice is visible.
+    }
+
+    /** Swaps the two streams' sides (and keeps the audio mode tied to the sides). */
+    private void swapSplit() {
+        if (!splitActive || player2 == null) return;
+        ExoPlayer tp = player;
+        player = player2;
+        player2 = tp;
+        String tu = hlsUrl;
+        hlsUrl = hlsUrl2;
+        hlsUrl2 = tu;
+        String tn = leftName;
+        leftName = rightName;
+        rightName = tn;
+        Item ti = currentItem;
+        currentItem = rightItem;
+        rightItem = ti;
+        player.clearVideoTextureView(surface2);
+        player2.clearVideoTextureView(surface);
+        player.setVideoTextureView(surface);
+        player2.setVideoTextureView(surface2);
+        applyAudio();
+        android.widget.Toast.makeText(this, "Swapped: " + leftName + " | " + rightName, android.widget.Toast.LENGTH_SHORT).show();
+        Log.i("CTV.Split", "swapped left=" + leftName + " right=" + rightName);
+    }
+
+    private void releaseSecondPlayerOnly() {
+        if (player2 != null) {
+            player2.release();
+            player2 = null;
+        }
+        if (hlsUrl2 != null) {
+            TwitchAdBlockProxy.stopForUrl(hlsUrl2);
+            hlsUrl2 = null;
+        }
+    }
+
+    private void releaseSecond() {
+        splitGen++;
+        releaseSecondPlayerOnly();
+    }
+
+    /** Closes the right-hand stream and restores the left stream full screen without interrupting it. */
+    private void closeSplitView() {
+        if (!splitActive) {
+            releaseSecond();
+            return;
+        }
+        releaseSecond();
+        splitActive = false;
+        main.removeCallbacks(badgeTick);
+        if (splitRow != null && splitRow.getParent() instanceof ViewGroup) {
+            ViewGroup parent = (ViewGroup) splitRow.getParent();
+            int index = parent.indexOfChild(splitRow);
+            splitRow.removeView(box);
+            parent.removeView(splitRow);
+            parent.addView(box, index, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        if (badgeLeft != null) badgeLeft.setVisibility(View.GONE);
+        if (badgeRight != null) badgeRight.setVisibility(View.GONE);
+        if (player != null) {
+            player.setVolume(1f);
+            Quality.apply(this, player, q);
+        }
+        audioMode = TwitchHls.SplitAudio.LEFT;
+        rightItem = null;
+        Log.i("CTV.Split", "split closed; player1 continues full screen");
+    }
+
+    private void toggleTwitchChat(final String channelLogin) {
+        if (chatView == null) return;
+        chatOpen = !chatOpen;
+        FrameLayout.LayoutParams pillLp = (FrameLayout.LayoutParams) adPill.getLayoutParams();
+        int chatW = Ui.dp(this, 360);
+        FrameLayout.LayoutParams boxLp = (FrameLayout.LayoutParams) box.getLayoutParams();
+        if (chatOpen) {
+            chatView.setVisibility(View.VISIBLE);
+            if (boxLp != null) {
+                boxLp.rightMargin = chatW;
+                box.setLayoutParams(boxLp);
+            }
+            if (chrome != null) chrome.setRightInset(chatW);
+            setStatusInset(chatW);
+            if (pillLp != null) {
+                pillLp.rightMargin = chatW + Ui.dp(this, 16);
+                adPill.setLayoutParams(pillLp);
+            }
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    final String tok = twitchSource != null && twitchSource.signedIn()
+                            ? twitchSource.getValidAccessToken() : "";
+                    final String login = twitchSource != null ? twitchSource.accountLogin() : "";
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            if (chatOpen && !isFinishing() && !isDestroyed()) {
+                                chatView.start(channelLogin, tok, login);
+                            }
+                        }
+                    });
+                }
+            }, "ctv-twitch-chat-init").start();
+        } else {
+            try {
+                chatView.stop();
+            } catch (RuntimeException e) {
+                android.util.Log.w("CTV.TwitchChat", "chat stop failed: " + e);
+            }
+            chatView.setVisibility(View.GONE);
+            if (boxLp != null) {
+                boxLp.rightMargin = 0;
+                box.setLayoutParams(boxLp);
+            }
+            if (chrome != null) chrome.setRightInset(0);
+            setStatusInset(0);
+            if (pillLp != null) {
+                pillLp.rightMargin = Ui.dp(this, 24);
+                adPill.setLayoutParams(pillLp);
+            }
+        }
+    }
+
+    private void promptTwitchChatSend() {
+        if (chatView == null || !chatView.canSend() || twitchSource == null) return;
+        final android.widget.EditText input = new android.widget.EditText(this);
+        input.setSingleLine(true);
+        input.setHint("Type a chat message…");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Send Twitch Chat")
+                .setView(input)
+                .setPositiveButton("Send", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        String msg = input.getText().toString().trim();
+                        if (!msg.isEmpty()) {
+                            chatView.sendMessage(msg, twitchSource.accountLogin());
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void toggleTwitchFollow(final String channelLogin, final boolean follow) {
+        if (twitchSource == null) return;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    final boolean now = twitchSource.setFollowingChannel(channelLogin, follow);
+                    twitchFollowing = now;
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            android.widget.Toast.makeText(PlayerActivity.this,
+                                    now ? "Following " + channelLogin : "Unfollowed " + channelLogin,
+                                    android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                } catch (final IOException e) {
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            android.widget.Toast.makeText(PlayerActivity.this,
+                                    "Could not update follow: " + e.getMessage(),
+                                    android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                }
+            }
+        }, "ctv-twitch-follow").start();
     }
 
     /** Keeps the video at its aspect ratio, centred. */

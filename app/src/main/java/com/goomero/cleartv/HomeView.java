@@ -230,21 +230,23 @@ final class HomeView extends HomeBase {
             addAdsMark(plate, s.id);
             tile.addView(plate, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-            TextView t = Ui.text(c, s.name.toUpperCase(java.util.Locale.ROOT), 17, Ui.TEXT);
+            boolean compact = Services.ALL.length >= 6;
+            TextView t = Ui.text(c, s.name.toUpperCase(java.util.Locale.ROOT), compact ? 13 : 17, Ui.TEXT);
             t.setTypeface(Ui.display(c));
-            t.setLetterSpacing(0.12f);
+            t.setLetterSpacing(compact ? 0.05f : 0.12f);
             Ui.oneLine(t);
-            t.setPadding(Ui.dp(c, Ui.S1), 0, Ui.dp(c, Ui.S1), 0);
+            int hPad = Ui.dp(c, compact ? 4 : Ui.S1);
+            t.setPadding(hPad, 0, hPad, 0);
             tile.addView(t, Ui.below(c, Ui.S2));
-            TextView sub = Ui.kicker(c, s.tagline, 11, Ui.SOFT);
+            TextView sub = Ui.kicker(c, s.tagline, compact ? 9.5f : 11, Ui.SOFT);
             Ui.oneLine(sub);
             tileSubs.put(s.id, sub);
             taglines.put(s.id, s.tagline);
-            sub.setPadding(Ui.dp(c, Ui.S1), 0, Ui.dp(c, Ui.S1), 0);
+            sub.setPadding(hPad, 0, hPad, 0);
             tile.addView(sub, Ui.below(c, Ui.S_HALF));
 
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Ui.dp(c, TILE_H), 1);
-            int m = Ui.dp(c, Ui.S1);
+            int m = Ui.dp(c, compact ? 6 : Ui.S1);
             lp.setMargins(m, m, m, m);
             row.addView(tile, lp);
             Ui.focusScale(tile);

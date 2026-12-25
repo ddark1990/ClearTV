@@ -25,6 +25,7 @@ import androidx.media3.exoplayer.drm.MediaDrmCallback;
 import androidx.media3.exoplayer.drm.MediaDrmCallbackException;
 import androidx.media3.exoplayer.hls.HlsDataSourceFactory;
 import androidx.media3.exoplayer.hls.HlsMediaSource;
+import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistParserFactory;
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist;
 import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist;
@@ -87,6 +88,19 @@ public final class FastLoad {
         });
         f.setLoadErrorHandlingPolicy(new Policy());
         if (liveOffsetS > 0) f.setPlaylistParserFactory(new LiveStart(liveOffsetS));
+        return f;
+    }
+
+    /** A progressive media source factory (e.g. MP4 clips) with the same short timeouts and fast retries. */
+    public static ProgressiveMediaSource.Factory progressive(String ua, @Nullable Map<String, String> headers) {
+        final DataSource.Factory[] media = tiers(ua, headers, MEDIA_MS);
+        ProgressiveMediaSource.Factory f = new ProgressiveMediaSource.Factory(new DataSource.Factory() {
+            @Override
+            public DataSource createDataSource() {
+                return new Escalating(media);
+            }
+        });
+        f.setLoadErrorHandlingPolicy(new Policy());
         return f;
     }
 

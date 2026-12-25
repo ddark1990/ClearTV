@@ -23,6 +23,7 @@ public final class Panel extends LinearLayout {
 
     private final FrameLayout host;
     private View restoreFocus;
+    private int rightInset;
 
     public Panel(Context c, FrameLayout host) {
         super(c);
@@ -34,6 +35,16 @@ public final class Panel extends LinearLayout {
         setClickable(true); // swallow touches so they never reach the page below
         setFocusable(false);
         setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
+    }
+
+    /** Extra right margin, e.g. the width of a docked side column, so the panel stays inside the content area. */
+    public void setRightInset(int px) {
+        rightInset = Math.max(0, px);
+        if (isShowing() && getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) getLayoutParams();
+            lp.rightMargin = Ui.dp(getContext(), Ui.SAFE_X) + rightInset;
+            setLayoutParams(lp);
+        }
     }
 
     public boolean isShowing() {
@@ -97,7 +108,7 @@ public final class Panel extends LinearLayout {
         int safeX = Ui.dp(c, Ui.SAFE_X), safeY = Ui.dp(c, Ui.SAFE_Y);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(Ui.dp(c, 380), ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.END | Gravity.TOP);
-        lp.setMargins(safeX, safeY, safeX, safeY);
+        lp.setMargins(safeX, safeY, safeX + rightInset, safeY);
         host.addView(this, lp);
         View f = focus > 0 && focus < rows.length ? getChildAt(focus + 1) : first;
         if (f != null) f.requestFocus();
